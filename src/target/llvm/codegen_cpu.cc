@@ -1045,6 +1045,14 @@ llvm::Value* CodeGenCPU::CreateIntrinsic(const CallNode* op) {
       TVM_FFI_ICHECK(load->dtype == dtype && load->buffer->dtype == dtype)
           << "tirx.atomic_add buffer element and load must have dtype " << dtype;
     }
+    Type address_type = GetType(op->args[0]);
+    if (const auto* pointer = address_type.as<PointerTypeNode>()) {
+      if (const auto* element = pointer->element_type.as<PrimTypeNode>();
+          element && element->dtype != dtype) {
+        TVM_FFI_THROW(ValueError) << "tirx.atomic_add pointer element dtype " << element->dtype
+                                  << " must match operation dtype " << dtype;
+      }
+    }
     llvm::Value* address = MakeValue(op->args[0]);
     llvm::Value* value = MakeValue(op->args[1]);
     address = builder_->CreatePointerCast(

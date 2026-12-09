@@ -118,9 +118,16 @@ def test_llvm_large_uintimm():
     assert a.numpy() == value + 3
 
 
+@pytest.fixture
+def llvm_atomic_add_host():
+    arch = tvm.target.codegen.llvm_get_system_triple().split("-", 1)[0]
+    if not re.fullmatch(r"x86(?:_64h?)?|i[3-9]86|(?:arm|thumb|aarch64).*", arch):
+        pytest.skip(f"LLVM CPU atomic_add requires an x86 or ARM target, got {arch}")
+
+
 @tvm.testing.requires_llvm
 @pytest.mark.parametrize("dtype", ["int32", "int64", "float32", "float64"])
-def test_llvm_atomic_add(dtype):
+def test_llvm_atomic_add(dtype, llvm_atomic_add_host):
     @T.prim_func
     def main(B: T.Buffer((3,), dtype), P: T.Buffer((1,), dtype)):
         P[0] = T.Call(dtype, "tirx.atomic_add", [T.address_of(B[1]), T.Cast(dtype, 3)])
@@ -136,7 +143,7 @@ def test_llvm_atomic_add(dtype):
 
 
 @tvm.testing.requires_llvm
-def test_llvm_atomic_add_vectorized():
+def test_llvm_atomic_add_vectorized(llvm_atomic_add_host):
     width = 8
 
     @T.prim_func
@@ -151,7 +158,69 @@ def test_llvm_atomic_add_vectorized():
 
 
 @tvm.testing.requires_llvm
-def test_llvm_atomic_add_parallel():
+def test_llvm_atomic_add_vectorized_step(llvm_atomic_add_host):
+    @T.prim_func
+    def main(B: T.Buffer((1,), "int32")):
+        for i in T.vectorized(0, 8, step=2):
+            T.evaluate(T.Call("int32", "tirx.atomic_add", [T.address_of(B[0]), 1]))
+
+    mod = tvm.tirx.build(main, target="llvm")
+    b = tvm.runtime.tensor(np.zeros(1, dtype="int32"))
+    mod(b)
+    assert b.numpy()[0] == 4
+
+
+@tvm.testing.requires_llvm
+def test_llvm_atomic_add_nested_vectorized(llvm_atomic_add_host):
+    @T.prim_func
+    def main(B: T.Buffer((1,), "int32")):
+        for i in T.vectorized(4):
+            for j in T.vectorized(4):
+                T.evaluate(T.Call("int32", "tirx.atomic_add", [T.address_of(B[0]), 1]))
+
+    mod = tvm.tirx.build(main, target="llvm")
+    b = tvm.runtime.tensor(np.zeros(1, dtype="int32"))
+    mod(b)
+    assert b.numpy()[0] == 16
+
+
+@tvm.testing.requires_llvm
+def test_llvm_atomic_add_vectorized_bind(llvm_atomic_add_host):
+    width = 8
+
+    @T.prim_func
+    def main(B: T.Buffer((1,), "int32"), P: T.Buffer((width,), "int32")):
+        for i in T.vectorized(width):
+            old = T.Call("int32", "tirx.atomic_add", [T.address_of(B[0]), 1])
+            P[i] = old
+
+    mod = tvm.tirx.build(main, target="llvm")
+    b = tvm.runtime.tensor(np.zeros(1, dtype="int32"))
+    p = tvm.runtime.empty((width,), "int32")
+    mod(b, p)
+    assert b.numpy()[0] == width
+    np.testing.assert_array_equal(np.sort(p.numpy()), np.arange(width))
+
+
+@tvm.testing.requires_llvm
+def test_llvm_atomic_add_vectorized_bound_addend(llvm_atomic_add_host):
+    width = 8
+
+    @T.prim_func
+    def main(A: T.Buffer((width,), "int32"), B: T.Buffer((1,), "int32")):
+        for i in T.vectorized(width):
+            x = A[i]
+            T.evaluate(T.Call("int32", "tirx.atomic_add", [T.address_of(B[0]), x]))
+
+    mod = tvm.tirx.build(main, target="llvm")
+    values = np.arange(1, width + 1, dtype="int32")
+    b = tvm.runtime.tensor(np.zeros(1, dtype="int32"))
+    mod(tvm.runtime.tensor(values), b)
+    assert b.numpy()[0] == values.sum()
+
+
+@tvm.testing.requires_llvm
+def test_llvm_atomic_add_parallel(llvm_atomic_add_host):
     if tvm.runtime.num_threads() < 2:
         pytest.skip("Atomic contention requires at least two TVM worker threads")
     n = 4096
@@ -171,7 +240,7 @@ def test_llvm_atomic_add_parallel():
 
 @tvm.testing.requires_llvm
 @pytest.mark.parametrize("dtype", ["bool", "float16", "bfloat16", "int32x4"])
-def test_llvm_atomic_add_unsupported_dtype(dtype):
+def test_llvm_atomic_add_unsupported_dtype(dtype, llvm_atomic_add_host):
     value = tvm.tirx.const(1, dtype)
 
     @T.prim_func
@@ -180,6 +249,94 @@ def test_llvm_atomic_add_unsupported_dtype(dtype):
 
     with pytest.raises(ValueError, match=rf"Unsupported tirx.atomic_add dtype {dtype}"):
         tvm.tirx.build(main, target="llvm")
+
+
+@tvm.testing.requires_llvm
+def test_llvm_atomic_add_bf16_before_bind_target(llvm_atomic_add_host):
+    @T.prim_func
+    def main(B: T.Buffer((1,), "bfloat16")):
+        T.evaluate(T.Call("bfloat16", "tirx.atomic_add", [B.data, T.bfloat16(1)]))
+
+    mod = tvm.IRModule({"main": main})
+    legalized = tvm.tirx.transform.BF16ComputeLegalize()(mod)
+    tvm.ir.assert_structural_equal(legalized["main"].body, main.body)
+    with pytest.raises(ValueError, match="Unsupported tirx.atomic_add dtype bfloat16"):
+        tvm.tirx.build(legalized, target="llvm")
+
+
+@tvm.testing.requires_llvm
+def test_llvm_atomic_add_local_bf16_addend(llvm_atomic_add_host):
+    @T.prim_func
+    def main(A: T.Buffer((1,), "float32"), B: T.Buffer((1,), "float32")):
+        local = T.alloc_buffer((1,), "bfloat16")
+        local[0] = T.Cast("bfloat16", A[0])
+        T.evaluate(
+            T.Call("float32", "tirx.atomic_add", [T.address_of(B[0]), T.Cast("float32", local[0])])
+        )
+
+    legalized = tvm.tirx.transform.BF16ComputeLegalize()(tvm.IRModule({"main": main}))
+    mod = tvm.tirx.build(legalized, target="llvm")
+    a = tvm.runtime.tensor(np.array([1.5], dtype="float32"))
+    b = tvm.runtime.tensor(np.array([2.25], dtype="float32"))
+    mod(a, b)
+    assert b.numpy()[0] == 3.75
+
+
+@tvm.testing.requires_llvm
+def test_llvm_atomic_add_local_bf16_addend_bind(llvm_atomic_add_host):
+    @T.prim_func
+    def main(
+        A: T.Buffer((1,), "float32"), B: T.Buffer((1,), "float32"), P: T.Buffer((1,), "float32")
+    ):
+        local = T.alloc_buffer((1,), "bfloat16")
+        local[0] = T.Cast("bfloat16", A[0])
+        old = T.Call("float32", "tirx.atomic_add", [T.address_of(B[0]), T.Cast("float32", local[0])])
+        P[0] = old
+
+    legalized = tvm.tirx.transform.BF16ComputeLegalize()(tvm.IRModule({"main": main}))
+    mod = tvm.tirx.build(legalized, target="llvm")
+    a = tvm.runtime.tensor(np.array([1.5], dtype="float32"))
+    b = tvm.runtime.tensor(np.array([2.25], dtype="float32"))
+    p = tvm.runtime.empty((1,), "float32")
+    mod(a, b, p)
+    assert p.numpy()[0] == 2.25
+    assert b.numpy()[0] == 3.75
+
+
+@tvm.testing.requires_llvm
+def test_llvm_atomic_add_pointer_dtype_mismatch(llvm_atomic_add_host):
+    @T.prim_func
+    def main(B: T.Buffer((1,), "int32")):
+        T.evaluate(T.Call("int64", "tirx.atomic_add", [B.data, T.int64(1)]))
+
+    with pytest.raises(ValueError, match="pointer element dtype int32 must match operation dtype int64"):
+        tvm.tirx.build(main, target="llvm")
+
+
+def test_bf16_compute_legalize_address_of_bind():
+    @T.prim_func
+    def main(i: T.int32):
+        buf = T.alloc_buffer((4,), "bfloat16")
+        p = T.address_of(buf[i])
+        T.evaluate(p)
+
+    legalized = tvm.tirx.transform.BF16ComputeLegalize()(tvm.IRModule({"main": main}))
+    tvm.ir.assert_structural_equal(legalized["main"], main)
+
+
+def test_bf16_compute_legalize_let_in_bind():
+    @T.prim_func
+    def main(A: T.Buffer((1,), "float32")):
+        x = T.bfloat16()
+        result = T.Let(x, where={x: T.Cast("bfloat16", A[0])})
+        T.evaluate(result)
+
+    legalized = tvm.tirx.transform.BF16ComputeLegalize()(tvm.IRModule({"main": main}))
+    bind, use = legalized["main"].body.seq
+    let = bind.value
+    assert bind.var.dtype == let.var.dtype == let.value.dtype == "float32"
+    assert let.body.same_as(let.var)
+    assert use.value.same_as(bind.var)
 
 
 @tvm.testing.requires_llvm
