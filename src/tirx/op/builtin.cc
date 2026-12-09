@@ -369,6 +369,7 @@ TIR_DEFINE_BUILTIN_FUNC(dp4a)
                                          Integer(ScriptDtypePrintLocation::kFirst));
 
 TIR_DEFINE_BUILTIN_FUNC(atomic_add)
+    .set_num_inputs(2)
     .set_attr<TCallEffectKind>("TCallEffectKind", Integer(CallEffectKind::kOpaque));
 
 TIR_DEFINE_BUILTIN_FUNC(nd_mem_alloc_with_scope)

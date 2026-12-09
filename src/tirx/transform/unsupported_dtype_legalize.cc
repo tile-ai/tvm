@@ -37,6 +37,13 @@
 namespace tvm {
 namespace tirx {
 
+static const BufferLoadNode* AddressedBufferLoad(const CallNode* call) {
+  if (call->op.same_as(builtin::address_of()) && call->args.size() == 1) {
+    return call->args[0].as<BufferLoadNode>();
+  }
+  return nullptr;
+}
+
 // NOTE: do not touch buffer on function boundary
 // remap internal fp8/bf16 buffer to f32 if they meet the following condition
 // - constant allocation size
@@ -75,6 +82,14 @@ class ComputeLegalizePlanner : public StmtExprVisitor {
   }
 
   virtual bool MatchDType(DataType dtype) const = 0;
+
+  void VisitExpr_(const CallNode* op) final {
+    if (const auto* load = AddressedBufferLoad(op)) {
+      // Taking this address pins the allocation to its original element width.
+      opaque_var_access_.insert(load->buffer->data);
+    }
+    StmtExprVisitor::VisitExpr_(op);
+  }
 
   void VisitStmt_(const BufferStoreNode* op) final {
     StmtExprVisitor::VisitStmt_(op);
@@ -171,6 +186,8 @@ class ComputeLegalizer : public StmtExprMutator {
   explicit ComputeLegalizer(DataType promote_dtype) : promote_dtype_(promote_dtype) {}
 
   PrimFunc LegalizeWithPlanner(PrimFunc func, ComputeLegalizePlanner* planner) {
+    auto target = func->GetAttr<Target>(tvm::attr::kTarget);
+    is_llvm_cpu_ = target.defined() && target.value()->kind->name == "llvm";
     planner->Plan(func);
     auto* n = func.CopyOnWrite();
     n->body = this->VisitStmt(std::move(n->body));
@@ -232,6 +249,34 @@ class ComputeLegalizer : public StmtExprMutator {
   }
 
   PrimExpr VisitExpr_(const CallNode* op) final {
+    if (const auto* load = AddressedBufferLoad(op)) {
+      // Visit the indices while preserving the buffer used as an lvalue.
+      PrimExpr indexed = ExprMutator::VisitExpr_(load);
+      Call address = ffi::GetRef<Call>(op);
+      if (indexed.get() != load) {
+        address.CopyOnWrite()->args.Set(0, indexed);
+      }
+      return address;
+    }
+    if (op->op.same_as(builtin::atomic_add())) {
+      TVM_FFI_ICHECK_EQ(op->args.size(), 2U) << "tirx.atomic_add expects an address and an addend";
+      TVM_FFI_ICHECK_EQ(op->args[1].dtype(), op->dtype)
+          << "tirx.atomic_add addend and result must have the same dtype";
+      // Promoting a fetch-add would change the width of the memory access.
+      if (is_llvm_cpu_ && MatchDType(op->dtype)) {
+        TVM_FFI_THROW(ValueError) << "Unsupported tirx.atomic_add dtype " << op->dtype
+                                  << " on LLVM CPU";
+      }
+      PrimExpr address = VisitExpr(op->args[0]);
+      PrimExpr addend = VisitExpr(op->args[1]);
+      if (MatchDType(op->dtype)) {
+        addend = cast(op->dtype, addend);
+      }
+      if (address.same_as(op->args[0]) && addend.same_as(op->args[1])) {
+        return ffi::GetRef<PrimExpr>(op);
+      }
+      return Call(op->dtype, op->op, {address, addend}, op->annotations, op->span);
+    }
     // presertve reinterpret<bf16>() behavior.
     if (op->op.same_as(builtin::reinterpret())) {
       return StmtExprMutator::VisitExpr_(op);
@@ -268,10 +313,10 @@ class ComputeLegalizer : public StmtExprMutator {
   }
 
   PrimExpr VisitExpr_(const LetNode* op) final {
-    PrimExpr value = PromoteToTarget(op->value);
+    PrimExpr value = PromoteToTarget(VisitExpr(op->value));
     Var var = op->var;
     if (value.dtype() != op->value.dtype()) {
-      var = op->var.copy_with_dtype(op->value.dtype());
+      var = op->var.copy_with_dtype(value.dtype());
       var_remap_[op->var] = var;
     }
 
@@ -298,10 +343,10 @@ class ComputeLegalizer : public StmtExprMutator {
   DEFINE_BIOP_EXPR_LEGALIZE(NENode, operator!=);
 
   Stmt VisitStmt_(const BindNode* op) final {
-    PrimExpr value = PromoteToTarget(op->value);
+    PrimExpr value = PromoteToTarget(VisitExpr(op->value));
     Var var = op->var;
     if (value.dtype() != op->value.dtype()) {
-      var = op->var.copy_with_dtype(op->value.dtype());
+      var = op->var.copy_with_dtype(value.dtype());
       var_remap_[op->var] = var;
     }
 
@@ -473,6 +518,7 @@ class ComputeLegalizer : public StmtExprMutator {
   }
 
  protected:
+  bool is_llvm_cpu_{false};
   DataType promote_dtype_;
   std::unordered_map<Buffer, Buffer, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> buffer_remap_;
   std::unordered_map<Var, Var> var_remap_;

@@ -294,14 +294,20 @@ class VecAllocAccess : public StmtExprMutator {
 class Vectorizer : public StmtMutator, public ExprFunctor<PrimExpr(const PrimExpr&)> {
  public:
   using ExprFunctor::VisitExpr;
-  using StmtMutator::operator();
 
   Vectorizer(Var var, PrimExpr var_lanes, Target target)
       : var_(var), var_lanes_(var_lanes), target_(target) {
     ramp_ = Ramp(IntImm(var->dtype, 0), IntImm(var->dtype, 1), var_lanes);
   }
 
+  ffi::Optional<Stmt> TryVectorize(const Stmt& body) {
+    Stmt result = VisitStmt(body);
+    if (scalarize_loop_) return std::nullopt;
+    return result;
+  }
+
   Stmt VisitStmt(const Stmt& stmt) final {
+    if (scalarize_loop_) return stmt;
     TVM_FFI_ICHECK(!need_scalarize_);
     Stmt ret = StmtMutator::VisitStmt(stmt);
     if (need_scalarize_) {
@@ -766,6 +772,7 @@ class Vectorizer : public StmtMutator, public ExprFunctor<PrimExpr(const PrimExp
     TVM_FFI_ICHECK(is_zero(op->min));
     TVM_FFI_ICHECK(!op->extent.dtype().is_scalable_or_fixed_length_vector());
     PrimExpr extent = this->VisitExpr(op->extent);
+    if (need_scalarize_) return ffi::GetRef<Stmt>(op);
     if (extent.dtype().is_scalable_or_fixed_length_vector()) {
       return Scalarize(ffi::GetRef<Stmt>(op));
     }
@@ -822,11 +829,12 @@ class Vectorizer : public StmtMutator, public ExprFunctor<PrimExpr(const PrimExp
   // Bind
   Stmt VisitStmt_(const BindNode* op) final {
     PrimExpr value = this->VisitExpr(op->value);
-    // if visit of value triggers need scalarize
-    // we need to scalarize the let
     if (need_scalarize_) {
+      // A Bind scopes over subsequent statements. Keep the definition and all
+      // its consumers together in the original loop body.
+      scalarize_loop_ = true;
       need_scalarize_ = false;
-      Scalarize(ffi::GetRef<Stmt>(op));
+      return ffi::GetRef<Stmt>(op);
     }
     TVM_FFI_ICHECK(!let_binding_.count(op->var)) << "SSA violation, a single var is binded twice";
     let_binding_[op->var] = value;
@@ -868,6 +876,7 @@ class Vectorizer : public StmtMutator, public ExprFunctor<PrimExpr(const PrimExp
   PrimExpr ramp_;
   // flag to mark requirment of scalarization.
   bool need_scalarize_{false};
+  bool scalarize_loop_{false};
   // Let binding
   std::unordered_map<Var, PrimExpr> let_binding_;
   // vectorizable property
@@ -951,15 +960,29 @@ class LoopVectorizer : public StmtMutator {
 
   Stmt VisitStmt_(const ForNode* op) final {
     if (op->kind == ForKind::kVectorized) {
-      auto* extent_as_int = op->extent.as<IntImmNode>();
+      // Keep each atomic update in the same iteration as its producers and consumers.
+      bool contains_atomic = CheckContains::StmtContains(op->body, [](const PrimExpr& expr) {
+        const auto* call = expr.as<CallNode>();
+        return call && call->op.same_as(builtin::atomic_add());
+      });
+      if (!contains_atomic) {
+        auto* extent_as_int = op->extent.as<IntImmNode>();
 
-      if (!extent_as_int || extent_as_int->value < 1) {
-        bool is_scalable_expr = CheckContains::ExprContains(op->extent, arith::IsVScaleCall);
-        TVM_FFI_ICHECK(is_scalable_expr && arith::TargetHasVLA(target_))
-            << "Failed to vectorize loop with extent " << op->extent << " for target " << target_;
+        if (!extent_as_int || extent_as_int->value < 1) {
+          bool is_scalable_expr = CheckContains::ExprContains(op->extent, arith::IsVScaleCall);
+          TVM_FFI_ICHECK(is_scalable_expr && arith::TargetHasVLA(target_))
+              << "Failed to vectorize loop with extent " << op->extent << " for target " << target_;
+        }
+        TVM_FFI_ICHECK(is_zero(op->min));
+        if (auto body = Vectorizer(op->loop_var, op->extent, target_).TryVectorize(op->body)) {
+          return body.value();
+        }
       }
-      TVM_FFI_ICHECK(is_zero(op->min));
-      return Vectorizer(op->loop_var, op->extent, target_)(op->body);
+      Stmt body = VisitStmt(op->body);
+      auto loop = CopyOnWrite(op);
+      loop->kind = ForKind::kSerial;
+      loop->body = std::move(body);
+      return For(loop);
     } else {
       return StmtMutator::VisitStmt_(op);
     }
