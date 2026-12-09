@@ -171,6 +171,8 @@ class ComputeLegalizer : public StmtExprMutator {
   explicit ComputeLegalizer(DataType promote_dtype) : promote_dtype_(promote_dtype) {}
 
   PrimFunc LegalizeWithPlanner(PrimFunc func, ComputeLegalizePlanner* planner) {
+    auto target = func->GetAttr<Target>(tvm::attr::kTarget);
+    is_llvm_cpu_ = target.defined() && target.value()->kind->name == "llvm";
     planner->Plan(func);
     auto* n = func.CopyOnWrite();
     n->body = this->VisitStmt(std::move(n->body));
@@ -232,6 +234,16 @@ class ComputeLegalizer : public StmtExprMutator {
   }
 
   PrimExpr VisitExpr_(const CallNode* op) final {
+    if (is_llvm_cpu_ && op->op.same_as(builtin::atomic_add())) {
+      TVM_FFI_ICHECK_EQ(op->args.size(), 2U) << "tirx.atomic_add expects an address and an addend";
+      TVM_FFI_ICHECK_EQ(op->args[1].dtype(), op->dtype)
+          << "tirx.atomic_add addend and result must have the same dtype";
+      // Promoting a fetch-add would change the width of the memory access.
+      if (MatchDType(op->dtype)) {
+        TVM_FFI_THROW(ValueError) << "Unsupported tirx.atomic_add dtype " << op->dtype
+                                  << " on LLVM CPU";
+      }
+    }
     // presertve reinterpret<bf16>() behavior.
     if (op->op.same_as(builtin::reinterpret())) {
       return StmtExprMutator::VisitExpr_(op);
@@ -473,6 +485,7 @@ class ComputeLegalizer : public StmtExprMutator {
   }
 
  protected:
+  bool is_llvm_cpu_{false};
   DataType promote_dtype_;
   std::unordered_map<Buffer, Buffer, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> buffer_remap_;
   std::unordered_map<Var, Var> var_remap_;

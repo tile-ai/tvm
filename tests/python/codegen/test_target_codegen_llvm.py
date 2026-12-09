@@ -119,6 +119,70 @@ def test_llvm_large_uintimm():
 
 
 @tvm.testing.requires_llvm
+@pytest.mark.parametrize("dtype", ["int32", "int64", "float32", "float64"])
+def test_llvm_atomic_add(dtype):
+    @T.prim_func
+    def main(B: T.Buffer((3,), dtype), P: T.Buffer((1,), dtype)):
+        P[0] = T.Call(dtype, "tirx.atomic_add", [T.address_of(B[1]), T.Cast(dtype, 3)])
+
+    mod = tvm.tirx.build(main, target="llvm")
+    opcode = "fadd" if dtype.startswith("float") else "add"
+    assert re.search(rf"\batomicrmw {opcode}\b[^\n]*\bmonotonic\b", mod.inspect_source("ll"))
+    b = tvm.runtime.tensor(np.array([5, 7, 9], dtype=dtype))
+    p = tvm.runtime.empty((1,), dtype)
+    mod(b, p)
+    np.testing.assert_array_equal(p.numpy(), [7])
+    np.testing.assert_array_equal(b.numpy(), [5, 10, 9])
+
+
+@tvm.testing.requires_llvm
+def test_llvm_atomic_add_vectorized():
+    width = 8
+
+    @T.prim_func
+    def main(B: T.Buffer((1,), "int32")):
+        for i in T.vectorized(width):
+            T.evaluate(T.Call("int32", "tirx.atomic_add", [T.address_of(B[0]), 1]))
+
+    mod = tvm.tirx.build(main, target="llvm")
+    b = tvm.runtime.tensor(np.zeros(1, dtype="int32"))
+    mod(b)
+    assert b.numpy()[0] == width
+
+
+@tvm.testing.requires_llvm
+def test_llvm_atomic_add_parallel():
+    if tvm.runtime.num_threads() < 2:
+        pytest.skip("Atomic contention requires at least two TVM worker threads")
+    n = 4096
+
+    @T.prim_func
+    def main(B: T.Buffer((1,), "int32"), P: T.Buffer((n,), "int32")):
+        for i in T.parallel(n):
+            P[i] = T.Call("int32", "tirx.atomic_add", [T.address_of(B[0]), 1])
+
+    mod = tvm.tirx.build(main, target="llvm")
+    b = tvm.runtime.tensor(np.zeros(1, dtype="int32"))
+    p = tvm.runtime.empty((n,), "int32")
+    mod(b, p)
+    assert b.numpy()[0] == n
+    np.testing.assert_array_equal(np.sort(p.numpy()), np.arange(n))
+
+
+@tvm.testing.requires_llvm
+@pytest.mark.parametrize("dtype", ["bool", "float16", "bfloat16", "int32x4"])
+def test_llvm_atomic_add_unsupported_dtype(dtype):
+    value = tvm.tirx.const(1, dtype)
+
+    @T.prim_func
+    def main(B: T.Buffer((1,), "int32")):
+        T.evaluate(T.Call(dtype, "tirx.atomic_add", [B.data, value]))
+
+    with pytest.raises(ValueError, match=rf"Unsupported tirx.atomic_add dtype {dtype}"):
+        tvm.tirx.build(main, target="llvm")
+
+
+@tvm.testing.requires_llvm
 def test_llvm_multi_parallel():
     @I.ir_module
     class Module:

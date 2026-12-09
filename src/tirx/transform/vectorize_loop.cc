@@ -518,6 +518,11 @@ class Vectorizer : public StmtMutator, public ExprFunctor<PrimExpr(const PrimExp
   }
   // Call
   PrimExpr VisitExpr_(const CallNode* op) final {
+    if (op->op.same_as(builtin::atomic_add())) {
+      // Even a loop-invariant address and addend require one update per lane.
+      need_scalarize_ = true;
+      return ffi::GetRef<PrimExpr>(op);
+    }
     if (op->op.same_as(builtin::if_then_else())) {
       return MutateIfThenElseExpr_(op);
     } else if (op->op.same_as(builtin::texture2d_load())) {

@@ -1459,8 +1459,8 @@ llvm::Value* CodeGenLLVM::CreateIntrinsic(const CallNode* op) {
     }
     return builder_->CreateShuffleVector(v0, v1, indices);
   } else if (op->op.same_as(builtin::atomic_add())) {
-    // TODO(masahi): Support atomic for CPU backend
-    TVM_FFI_THROW(InternalError) << "CPU backend does not support atomic add yet.";
+    TVM_FFI_THROW(InternalError) << "tirx.atomic_add is unsupported for LLVM target "
+                                 << llvm_target_->GetTargetTriple();
   } else if (op->op.same_as(builtin::start_profile_intrinsic()) ||
              op->op.same_as(builtin::end_profile_intrinsic())) {
     LOG(INFO) << "Ignoring profile_intrinsic ... " << op->op;

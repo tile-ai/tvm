@@ -1011,6 +1011,47 @@ void CodeGenCPU::AddStartupFunction() {
 }
 
 llvm::Value* CodeGenCPU::CreateIntrinsic(const CallNode* op) {
+  if (op->op.same_as(builtin::atomic_add())) {
+    llvm::Triple triple(llvm_target_->GetTargetTriple());
+    if (!(triple.isX86() || triple.isARM() || triple.isThumb() || triple.isAArch64())) {
+      return CodeGenLLVM::CreateIntrinsic(op);
+    }
+    TVM_FFI_ICHECK_EQ(op->args.size(), 2U) << "tirx.atomic_add expects an address and an addend";
+    TVM_FFI_ICHECK(op->args[0].dtype().is_handle() && op->args[0].dtype().is_scalar())
+        << "tirx.atomic_add expects a scalar handle address";
+    DataType dtype = op->dtype;
+    TVM_FFI_ICHECK_EQ(op->args[1].dtype(), dtype)
+        << "tirx.atomic_add addend and result must have the same dtype";
+    llvm::AtomicRMWInst::BinOp operation;
+    int bits = dtype.bits();
+    if (dtype.is_scalar() && (dtype.is_int() || dtype.is_uint()) &&
+        (bits == 8 || bits == 16 || bits == 32 || bits == 64)) {
+      operation = llvm::AtomicRMWInst::Add;
+    } else if (dtype.is_scalar() && dtype.is_float() && (bits == 32 || bits == 64)) {
+      operation = llvm::AtomicRMWInst::FAdd;
+    } else {
+      TVM_FFI_THROW(ValueError)
+          << "Unsupported tirx.atomic_add dtype " << dtype
+          << " on LLVM CPU. Expected scalar int/uint{8,16,32,64} or float32/64";
+    }
+    if (const auto* addr = op->args[0].as<CallNode>();
+        addr && addr->op.same_as(builtin::address_of())) {
+      TVM_FFI_ICHECK_EQ(addr->args.size(), 1U) << "tirx.atomic_add expects address_of(BufferLoad)";
+      const auto* load = addr->args[0].as<BufferLoadNode>();
+      TVM_FFI_ICHECK(load && !load->predicate.defined())
+          << "tirx.atomic_add expects an unpredicated BufferLoad";
+      TVM_FFI_ICHECK(load->indices.size() == 1 && load->indices[0].dtype().is_scalar())
+          << "tirx.atomic_add requires a flattened buffer with a scalar index";
+      TVM_FFI_ICHECK(load->dtype == dtype && load->buffer->dtype == dtype)
+          << "tirx.atomic_add buffer element and load must have dtype " << dtype;
+    }
+    llvm::Value* address = MakeValue(op->args[0]);
+    llvm::Value* value = MakeValue(op->args[1]);
+    address = builder_->CreatePointerCast(
+        address, llvmGetPointerTo(value->getType(), address->getType()->getPointerAddressSpace()));
+    return builder_->CreateAtomicRMW(operation, address, value, llvm::MaybeAlign(bits / 8),
+                                     llvm::AtomicOrdering::Monotonic, llvm::SyncScope::System);
+  }
   if (op->op.same_as(builtin::tvm_call_packed_lowered())) {
     return CreateCallPacked(op);
   } else if (op->op.same_as(builtin::tvm_call_trace_packed_lowered())) {

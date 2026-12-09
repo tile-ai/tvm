@@ -809,7 +809,10 @@ TVM_DLL const Op& vectorcombine();
 TVM_DLL const Op& dp4a();
 
 /*!
- * \brief atomic add instruction, corresponding e.g. to atomicAdd in CUDA
+ * \brief Atomically add a scalar value to memory and return the value before the addition.
+ *
+ * atomic_add(address, value) takes a handle to a naturally aligned element and a
+ * scalar addend. The element, addend, and result have the same dtype.
  */
 TVM_DLL const Op& atomic_add();
 /*!
