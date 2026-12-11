@@ -109,7 +109,7 @@ def compare_float_value(value, expect, msg):
     "dtype, literals",
     [
         ["float16", [-65504.0, 3.14, 65504.0, np.inf, np.nan]],
-        ["bfloat16", [-3.38953139e38, 3.38953139e38, 3.14]],
+        ["bfloat16", [-float.fromhex("0x1.fep127"), float.fromhex("0x1.fep127"), 3.14]],
         ["float32", [np.finfo("float32").min, 3.14, np.finfo("float32").max, np.inf, np.nan]],
         ["float64", [np.finfo("float64").min, 3.14, np.finfo("float64").max, np.inf, np.nan]],
     ],
@@ -124,14 +124,21 @@ def test_tir_make_floatimm(dtype, literals):
     "dtype, literals",
     [
         ["float16", [-65505.0, 65505.0]],
+        ["bfloat16", [-float.fromhex("0x1.fffffep127"), float.fromhex("0x1.fffffep127")]],
         ["float32", [-3.402e39, 3.402e39]],
     ],
 )
 def test_tir_invalid_floatimm(dtype, literals):
-    """Currently only fp16 and fp32 have range check."""
+    """Out-of-range finite literals for fp16, bf16, and fp32 should be rejected."""
     for l in literals:
         with pytest.raises(tvm.TVMError):
             tirx.const(l, dtype)
+
+
+def test_tir_bfloat16_min_max_value():
+    expected_max = float.fromhex("0x1.fep127")
+    assert tirx.max_value("bfloat16").value == expected_max
+    assert tirx.min_value("bfloat16").value == -expected_max
 
 
 @pytest.mark.parametrize("dtype", ["float16", "float32", "float64"])
