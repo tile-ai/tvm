@@ -35,6 +35,7 @@
 // Centralized header for constant folders.
 #include "../../arith/const_fold.h"
 #include "../../arith/scalable_expression.h"
+#include "../../support/limits.h"
 #include "../../target/datatype/registry.h"
 
 namespace tvm {
@@ -305,7 +306,7 @@ PrimExpr max_value(const DataType& dtype, Span span) {
       return FloatImm(dtype, 65504.0, span);
     }
   } else if (dtype.is_bfloat16()) {
-    return FloatImm(dtype, std::numeric_limits<float>::max(), span);
+    return FloatImm(dtype, support::kMaxBFloat16, span);
   } else if (dtype.is_float8()) {
     // according to https://arxiv.org/pdf/2209.05433.pdf
     if (dtype.code() == DataType::TypeCode::kFloat8_e5m2) {
@@ -366,7 +367,7 @@ PrimExpr min_value(const DataType& dtype, Span span) {
       return FloatImm(dtype, -65504.0, span);
     }
   } else if (dtype.is_bfloat16()) {
-    return FloatImm(dtype, std::numeric_limits<float>::lowest(), span);
+    return FloatImm(dtype, -support::kMaxBFloat16, span);
   } else if (dtype.is_float8()) {
     // according to https://arxiv.org/pdf/2209.05433.pdf
     if (dtype.code() == DataType::TypeCode::kFloat8_e5m2) {
