@@ -79,9 +79,10 @@ inline bool IsIndexType(const DataType& type) {
 
 /*! \brief Helper to get const folding result repr in int64. */
 inline int64_t GetFoldResultInt64Repr(int64_t x, const DataType& dtype) {
-  if (dtype.bits() < 64) {
-    x &= (1LL << dtype.bits()) - 1;
-  }
+  // A full-width result already has the required bit pattern. Sign
+  // extension there would itself subtract INT64_MIN in signed arithmetic.
+  if (dtype.bits() >= 64) return x;
+  x &= static_cast<int64_t>((uint64_t{1} << dtype.bits()) - 1);
   if (dtype.is_int()) {
     // get sign extended value of integer with specified bits
     int64_t m = 1LL << (dtype.bits() - 1);

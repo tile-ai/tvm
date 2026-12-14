@@ -35,6 +35,7 @@
 #include "./scalable_expression.h"
 #include "const_fold.h"
 #include "product_normal_form.h"
+#include "rewrite_simplify.h"
 
 namespace tvm {
 namespace arith {
@@ -50,7 +51,7 @@ Analyzer::Analyzer()
       z3_prover(this) {
   // Capture the compilation default now, even if Z3 materializes only after
   // this PassContext exits. Explicit per-analyzer settings can still override it.
-  auto limit = transform::PassContext::Current()->GetConfig<Integer>("arith.z3_rlimit");
+  auto limit = tvm::transform::PassContext::Current()->GetConfig<Integer>("arith.z3_rlimit");
   if (limit.defined()) {
     int64_t value = limit.value()->value;
     TVM_FFI_CHECK(value >= 0 && value <= std::numeric_limits<unsigned>::max(), ValueError)
@@ -327,6 +328,13 @@ bool Analyzer::CanProve(const PrimExpr& expr, ProofStrength strength) {
     if (const auto* ptr_ge = expr.as<tirx::GENode>()) {
       pos_diff = ptr_ge->a - ptr_ge->b;
       lower_bound = 0;
+    }
+    // Not through a difference whose constant term is outside the type.
+    if (pos_diff) {
+      const auto* sub = pos_diff.value().as<tirx::SubNode>();
+      if (sub != nullptr && DifferenceConstantLeavesType(sub->a, sub->b)) {
+        pos_diff = std::nullopt;
+      }
     }
     if (pos_diff) {
       PrimExpr simplified_diff = this->Simplify(pos_diff.value());

@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "constraint_extract.h"
+#include "int_operator.h"
 #include "pattern_match.h"
 
 namespace tvm {
@@ -350,7 +351,7 @@ std::tuple<PrimExpr, PrimExpr, int64_t> ExtractOffsets(const PrimExpr& lhs, cons
     PVar<IntImm> c;
     if ((x + c).Match(expr)) {
       return {x.Eval(), c.Eval()->value};
-    } else if ((x - c).Match(expr)) {
+    } else if ((x - c).Match(expr) && c.Eval()->value != INT64_MIN) {
       return {x.Eval(), -c.Eval()->value};
     } else if (c.Match(expr)) {
       return {0, c.Eval()->value};
@@ -361,6 +362,11 @@ std::tuple<PrimExpr, PrimExpr, int64_t> ExtractOffsets(const PrimExpr& lhs, cons
 
   auto lhs_split = extract_offset(lhs);
   auto rhs_split = extract_offset(rhs);
+  // Keep the original expressions as keys when their relative offset
+  // cannot be formed in the host type.
+  if (WillOverflow<SubNode>(rhs_split.second, lhs_split.second, INT64_MIN, INT64_MAX)) {
+    return {lhs, rhs, 0};
+  }
   return {lhs_split.first, rhs_split.first, rhs_split.second - lhs_split.second};
 }
 
@@ -394,6 +400,11 @@ TransitiveComparisonAnalyzer::Impl::FromExpr(const PrimExpr& expr) {
   }
 
   auto [lhs, rhs, offset] = ExtractOffsets(lhs_expr, rhs_expr);
+  // Strict comparisons are normalized by adjusting the offset by one.
+  if ((res == CompareResult::kLT && offset == INT64_MIN) ||
+      (res == CompareResult::kGT && offset == INT64_MAX)) {
+    return std::nullopt;
+  }
   Key lhs_key = ExprToKey(lhs);
   Key rhs_key = ExprToKey(rhs);
 
@@ -467,7 +478,7 @@ std::optional<TransitiveComparisonAnalyzer::Impl::Comparison>
 TransitiveComparisonAnalyzer::Impl::Comparison::WithLHS(Key new_lhs) const {
   if (new_lhs == lhs_) {
     return *this;
-  } else if (new_lhs == rhs_) {
+  } else if (new_lhs == rhs_ && offset_ != INT64_MIN) {
     return Comparison(rhs_, lhs_, -offset_, Reverse(result_));
   } else {
     return std::nullopt;
@@ -755,6 +766,7 @@ TransitiveComparisonAnalyzer::Impl::DFSFromLHS(Key lhs_key, Key rhs_key) const {
 
       for (const auto& prev : prev_knowns_using_middle) {
         CompareResult new_result = CompareResult::kUnknown;
+        if (WillOverflow<AddNode>(prev.offset_, cmp.offset_, INT64_MIN, INT64_MAX)) continue;
         int64_t new_offset = prev.offset_ + cmp.offset_;
 
         if (prev.result_ == CompareResult::kEQ) {

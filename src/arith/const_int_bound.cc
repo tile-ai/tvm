@@ -256,8 +256,8 @@ class ConstIntBoundAnalyzer::Impl
     Entry a = VisitExpr(op->a);
     Entry b = VisitExpr(op->b);
     Entry ret;
-    ret.min_value = InfAwareAdd(a.min_value, -b.max_value);
-    ret.max_value = InfAwareAdd(a.max_value, -b.min_value);
+    ret.min_value = InfAwareSub(a.min_value, b.max_value);
+    ret.max_value = InfAwareSub(a.max_value, b.min_value);
 
     return ret;
   }
@@ -679,6 +679,21 @@ class ConstIntBoundAnalyzer::Impl
     }
     return x + y;
   }
+
+  // Subtract directly. Negating INT64_MIN before checking overflow is undefined,
+  // even when the difference is representable.
+  static int64_t InfAwareSub(int64_t x, int64_t y) {
+    if (x == kPosInf || x == kNegInf) {
+      TVM_FFI_ICHECK_NE(x, y);
+      return x;
+    }
+    if (y == kPosInf || y == kNegInf) return -y;
+    if (WillOverflow<SubNode>(x, y, kNegInf, kPosInf)) {
+      return y < 0 ? kPosInf : kNegInf;
+    }
+    return x - y;
+  }
+
   /*!
    * \brief Compute x * y, aware of inf.
    * \param x The left operand.

@@ -79,6 +79,21 @@ struct RewriteSimplifierStats : ffi::ObjectRef {
   TVM_DEFINE_OBJECT_REF_COW_METHOD(RewriteSimplifierStatsNode);
 };
 
+//! Whether forming the signed constant difference would overflow its type.
+bool DifferenceConstantLeavesType(DataType dtype, int64_t a, int64_t b);
+
+/*!
+ * \brief Whether the constant term of `x - y` is outside the signed integer type of `x` and `y`.
+ *
+ * The difference of two values of a type is not always a value of the type: `x - min` is not, as
+ * the negated minimum is not. Its constant term then has no literal of the type. The canonical
+ * form must preserve the subtraction. Compare such a pair without forming the difference.
+ *
+ * The constant term of an operand is its value when it is a literal, and the literal it ends in
+ * when it is a sum.
+ */
+bool DifferenceConstantLeavesType(const PrimExpr& x, const PrimExpr& y);
+
 /*!
  * \brief Rewrite-based simplifier.
  *
