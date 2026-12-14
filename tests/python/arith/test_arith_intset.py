@@ -45,6 +45,67 @@ def test_basic():
     assert s.max_value.value == 2
 
 
+def test_cast():
+    ck = IntSetChecker()
+    x = tirx.Var("x", "int32")
+    y = tirx.Var("y", "int64")
+    for var, bounds, dtype, expected in [
+        (x, (-5, 100), "int8", (-5, 100)),
+        (x, (0, 511), "int64", (0, 511)),
+        (x, (0, 5), "uint64", (0, 5)),
+        (x, (0, 511), "uint8", (0, 255)),
+        (x, (100, 300), "int8", (-128, 127)),
+        (x, (-1, -1), "uint8", (0, 255)),
+        (x, (-1, 1), "bool", (0, 1)),
+        (x, (0, 1), "bool", (0, 1)),
+        (x, (1, 1), "bool", (1, 1)),
+    ]:
+        ck.verify(var.astype(dtype), {var: tvm.arith.IntervalSet(*bounds)}, expected)
+
+    for var, bounds in [(x, (-1, 5)), (y, (-5, -1))]:
+        result = ck.analyzer.int_set(var.astype("uint64"), {var: tvm.arith.IntervalSet(*bounds)})
+        assert result.min_value.value == 0
+        assert result.max_value.same_as(tvm.arith.int_set.pos_inf())
+
+
+def test_uint63_cast_endpoints():
+    ck = IntSetChecker()
+    x = tirx.Var("x", "int32")
+    ck.verify(x.astype("uint63"), {x: tvm.arith.IntervalSet(0, 9)}, (0, 9))
+    result = ck.analyzer.int_set(x.astype("uint63"), {x: tvm.arith.IntervalSet(-1, 1)})
+    assert result.min_value.value == 0
+    assert result.max_value.value == 2**63 - 1
+
+
+def test_large_uint_cast_endpoints():
+    analyzer = tvm.arith.Analyzer()
+    x = tirx.Var("x", "uint64")
+    bounds = tvm.arith.IntervalSet(tirx.const(0, "uint64"), tirx.const(2**64 - 1, "uint64"))
+    result = analyzer.int_set(x.astype("int64"), {x: bounds})
+    assert result.min_value.value == -(2**63)
+    assert result.max_value.value == 2**63 - 1
+    result = analyzer.int_set(x.astype("uint8"), {x: bounds})
+    assert result.min_value.value == 0
+    assert result.max_value.value == 255
+
+
+def test_symbolic_cast_crossing_the_sign_bit():
+    x, k = tirx.Var("x", "int32"), tirx.Var("k", "int32")
+    # At k = 127 the cast endpoints would be [127, -128].
+    IntSetChecker().verify(x.astype("int8"), {x: tvm.arith.IntervalSet(k, k + 1)}, (-128, 127))
+
+
+def test_vector_cast_bounds_are_scalar():
+    for dtype, start, expected in [
+        ("int8x4", 126, (-128, 127)),
+        ("uint8x4", -1, (0, 255)),
+        ("boolx4", 0, (0, 1)),
+        ("int8x4", 1, (1, 4)),
+    ]:
+        result = tvm.arith.IntSet.vector(tirx.Cast(dtype, tirx.Ramp(start, 1, 4)))
+        assert (result.min_value.value, result.max_value.value) == expected
+
+
 def test_vector():
     base = 10
     stride = 3

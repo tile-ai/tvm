@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <optional>
 
+#include "cast_bounds.h"
 #include "constraint_extract.h"
 #include "int_operator.h"
 #include "pattern_match.h"
@@ -209,8 +210,12 @@ class ConstIntBoundAnalyzer::Impl
       a = VisitExpr(op->value);
     }
 
-    Entry b = Everything(op->dtype);
-    return Intersect(a, b);
+    Entry target = Everything(op->dtype);
+    if (IntegerCastCanWrap(op->value.dtype(), op->dtype) &&
+        !FitsCastRange(op->dtype, a.min_value, a.max_value)) {
+      return target;
+    }
+    return Intersect(a, target);
   }
 
   /*!
