@@ -316,6 +316,60 @@ def test_z3_shift_does_not_poison_solver():
         assert not analyzer.can_prove(a == a + 1)
 
 
+@pytest.fixture
+def z3_proof():
+    analyzer = tvm.arith.Analyzer()
+    if analyzer.get_smtlib2() == "; Z3 Prover is disabled.":
+        pytest.skip("Z3 support is disabled")
+    z3 = pytest.importorskip("z3")
+
+    def prove(expr):
+        solver = z3.Solver()
+        solver.from_string(analyzer.get_smtlib2(expr))
+        result = solver.check()
+        assert result != z3.unknown, solver.reason_unknown()
+        return result == z3.unsat
+
+    return analyzer, prove
+
+
+def test_z3_cast_to_bool_is_nonzero(z3_proof):
+    analyzer, prove = z3_proof
+    i = tirx.Var("i", "int32")
+    remainder = tirx.truncmod(i, 4)
+    with analyzer.constraint_scope(tirx.Cast("bool", remainder)):
+        assert not prove(remainder == 1)
+        assert prove(remainder != 0)
+
+
+def test_z3_integer_cast_wraps(z3_proof):
+    analyzer, prove = z3_proof
+    i = tirx.Var("i", "int32")
+    j = tirx.Var("j", "int64")
+    small = tirx.Var("small", "int16")
+    assert not prove(i.astype("int8").astype("int32") == i)
+    assert not prove(i.astype("uint8").astype("int32") == i)
+    with analyzer.constraint_scope(i == -1):
+        assert prove(i.astype("uint32") == tirx.const(2**32 - 1, "uint32"))
+        assert not prove(i.astype("uint32") < tirx.const(256, "uint32"))
+    with analyzer.constraint_scope(j == -1):
+        assert not prove(j.astype("uint64") < tirx.const(256, "uint64"))
+        assert prove(j.astype("uint64") > tirx.const(2**32, "uint64"))
+    assert prove(small.astype("int32") == small)
+    assert prove(i.astype("int64") == i)
+
+
+def test_z3_unsupported_width_casts_are_conservative(z3_proof):
+    analyzer, prove = z3_proof
+    x = tirx.Var("x", "int32")
+    wide = tirx.Var("wide", "uint128")
+    with analyzer.constraint_scope(x == 1):
+        assert not prove(tirx.Cast("int65", x) == tirx.const(0, "int65"))
+        assert not prove(tirx.Cast("uint128", x) == tirx.const(0, "uint128"))
+    with analyzer.constraint_scope(wide == tirx.const(0, "uint128")):
+        assert not prove(tirx.Cast("int32", wide) == 1)
+
+
 def test_z3_truncdiv_truncmod_semantics():
     analyzer = tvm.arith.Analyzer()
     if analyzer.get_smtlib2() == "; Z3 Prover is disabled.":

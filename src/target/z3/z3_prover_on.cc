@@ -240,13 +240,15 @@ public:
     auto dtype = op->dtype;
     std::string name = ns.GetNewName(ref);
     if (!memo_scopes_.empty()) memo_scopes_.back().names.push_back(name);
-    /// TVM max_val can't handle uint64 max correctly, so we special case it here
     if(dtype.is_bool()) {
       return ctx->bool_const(name.c_str());
     }
     else {
       z3::expr e = ctx->int_const(name.c_str());
-      if(dtype.is_uint() && dtype.bits() == 64) {
+      // IntImm cannot represent both endpoints for these widths.
+      if (!HasNativeWidth(dtype)) {
+        if (dtype.is_uint()) solver->add(e >= 0);
+      } else if (dtype.is_uint() && dtype.bits() == 64) {
         solver->add(ctx->int_val(0) <= e && e <= ctx->int_val((uint64_t)UINT64_MAX));
       } else {
         auto min_val = Downcast<IntImm>(min_value(dtype))->value;
@@ -765,15 +767,25 @@ private:
     }
     return VisitExpr(op->body);
   }
-  z3::expr VisitExpr_(const CastNode * op) override {
-    // if the inner dtype is valid, we just visit it
-    if (IsValidDType(op->value->dtype) && IsValidDType(op->dtype)) {
-      return VisitInt(op->value);
-    } else {
-      // otherwise, we create a new free z3 variable
-      return Create(op);
+  static bool HasNativeWidth(DataType dtype) { return dtype.bits() > 0 && dtype.bits() <= 64; }
+
+  z3::expr VisitExpr_(const CastNode* op) override {
+    DataType from = op->value.dtype(), to = op->dtype;
+    if (!IsValidDType(from) || !IsValidDType(to)) return Create(op);
+    if (to.is_bool()) return VisitBool(op->value);
+    if (!HasNativeWidth(from) || !HasNativeWidth(to)) return Create(op);
+
+    z3::expr value = VisitInt(op->value);
+    // Only domain-preserving conversions are identities over Z3 integers.
+    if (from.is_bool() || (from.is_uint() == to.is_uint() && from.bits() <= to.bits()) ||
+        (from.is_uint() && to.is_int() && from.bits() < to.bits())) {
+      return value;
     }
+    z3::expr half = ctx->int_val(uint64_t{1} << (to.bits() - 1));
+    z3::expr modulus = half + half;
+    return to.is_uint() ? z3::mod(value, modulus) : z3::mod(value + half, modulus) - half;
   }
+
   z3::expr VisitExpr_(const VarNode *op) override {
     return Create(op);
   }
