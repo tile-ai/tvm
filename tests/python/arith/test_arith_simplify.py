@@ -370,6 +370,23 @@ def test_z3_unsupported_width_casts_are_conservative(z3_proof):
         assert not prove(tirx.Cast("int32", wide) == 1)
 
 
+def test_z3_bitwise_result_signedness(z3_proof):
+    analyzer, prove = z3_proof
+    for dtype in ["uint8", "uint32"]:
+        x = tirx.Var("x_" + dtype, dtype)
+        with analyzer.constraint_scope(x < tirx.const(2, dtype)):
+            inverted = tirx.bitwise_not(x)
+            assert prove(inverted >= tirx.const(0, dtype))
+            assert not prove(inverted < tirx.const(100, dtype))
+
+    signed = tirx.Var("signed", "int8")
+    masked = tirx.Call(
+        "int8", tvm.ir.Op.get("tirx.bitwise_and"), [signed, tirx.const(255, "int32")]
+    )
+    with analyzer.constraint_scope(signed == tirx.const(-1, "int8")):
+        assert prove(masked == tirx.const(-1, "int8"))
+
+
 def test_z3_truncdiv_truncmod_semantics():
     analyzer = tvm.arith.Analyzer()
     if analyzer.get_smtlib2() == "; Z3 Prover is disabled.":

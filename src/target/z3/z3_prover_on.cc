@@ -859,52 +859,47 @@ private:
     uint64_t modulus = static_cast<uint64_t>(*imm) + 1;
     if ((modulus & (modulus - 1)) != 0) return std::nullopt;
 
-    // The bit-vector path interprets its result as signed. When the mask
-    // clears the sign bit, x & (2^k - 1) equals x mod 2^k even for negative x.
+    // If the mask clears the result sign bit, x & (2^k - 1) equals
+    // x mod 2^k for either signedness, even for negative x.
     if (modulus > (uint64_t{1} << (bit_width - 1))) return std::nullopt;
     return z3::mod(VisitInt(value), ctx->int_val(modulus));
   }
 
-  /// @brief Helper function to visit binary bitwise operations
-  z3::expr VisitBitwiseOp(z3::expr(*op_func)(const z3::expr &, const z3::expr &), const CallNode *op) {
-    if (op->args.size() != 2) {
-      LOG(FATAL) << "Binary bitwise operation expects 2 arguments, got " << op->args.size();
-      TVM_FFI_UNREACHABLE();
-    }
+  static bool IsBitOperand(DataType dtype) { return IsValidDType(dtype) && HasNativeWidth(dtype); }
 
-    const PrimExpr &a = op->args[0];
-    const PrimExpr &b = op->args[1];
-    unsigned bit_width = std::max(op->args[0].dtype().bits(), op->args[1].dtype().bits());
-
-    if (IsValidDType(a->dtype) && IsValidDType(b->dtype)) {
-      if (op->op.same_as(tirx::builtin::bitwise_and())) {
-        if (auto masked = TryLowBitMask(a, b, bit_width)) return *masked;
-        if (auto masked = TryLowBitMask(b, a, bit_width)) return *masked;
-      }
-      return z3::bv2int(op_func(z3::int2bv(bit_width, VisitInt(a)), z3::int2bv(bit_width, VisitInt(b))), true);
-    } else {
-      return Create(op);
-    }
+  // Operate at the result width. Preserve the operand sign when extending a
+  // narrower input, even if the preceding integer arithmetic overflowed.
+  z3::expr AsBits(const PrimExpr& operand, unsigned width) {
+    unsigned bits = operand.dtype().bits();
+    z3::expr value = VisitInt(operand);
+    if (bits >= width) return z3::int2bv(width, value);
+    z3::expr narrow = z3::int2bv(bits, value);
+    return operand.dtype().is_int() ? z3::sext(narrow, width - bits)
+                                    : z3::zext(narrow, width - bits);
   }
 
-  /// @brief Helper function to visit unary bitwise not operation
-  z3::expr VisitBitwiseNotOp(const CallNode *op) {
-    if (op->args.size() != 1) {
-      LOG(FATAL) << "Bitwise not operation expects 1 argument, got " << op->args.size();
-      TVM_FFI_UNREACHABLE();
-    }
-
-    const PrimExpr &a = op->args[0];
-
-    if (IsValidDType(a->dtype)) {
-      // Cast integer to bit-vector, apply bitwise not, then cast back.
-      unsigned bit_width = a.dtype().bits();
-      z3::expr a_int = VisitInt(a);
-      z3::expr a_bv = z3::int2bv(bit_width, a_int);
-      return z3::bv2int(~a_bv, true);
-    } else {
+  z3::expr VisitBitwiseOp(Z3BinOp op_func, const CallNode* op) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 2);
+    const PrimExpr& a = op->args[0];
+    const PrimExpr& b = op->args[1];
+    if (!IsBitOperand(a.dtype()) || !IsBitOperand(b.dtype()) || !IsBitOperand(op->dtype)) {
       return Create(op);
     }
+    unsigned width = op->dtype.bits();
+    if (op->op.same_as(tirx::builtin::bitwise_and())) {
+      if (auto masked = TryLowBitMask(a, b, width)) return *masked;
+      if (auto masked = TryLowBitMask(b, a, width)) return *masked;
+    }
+    z3::expr lhs = AsBits(a, width);
+    z3::expr rhs = AsBits(b, width);
+    return z3::bv2int(op_func(lhs, rhs), op->dtype.is_int());
+  }
+
+  z3::expr VisitBitwiseNotOp(const CallNode* op) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 1);
+    const PrimExpr& a = op->args[0];
+    if (!IsBitOperand(a.dtype()) || !IsBitOperand(op->dtype)) return Create(op);
+    return z3::bv2int(~AsBits(a, op->dtype.bits()), op->dtype.is_int());
   }
 
   /// @brief Helper function to visit shift operations
