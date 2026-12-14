@@ -475,14 +475,17 @@ class ConstIntBoundAnalyzer::Impl
     }
   }
 
+  // Bound evaluation shifts int64_t endpoints. The count must be valid
+  // for the source operation and for the host calculation.
+  static bool ValidShiftCounts(Entry count, DataType dtype) {
+    return count.min_value >= 0 && count.max_value < std::min<int>(dtype.bits(), 64);
+  }
+
   Entry VisitLeftShift(const CallNode* op) {
     Entry a = VisitExpr(op->args[0]);
     Entry b = VisitExpr(op->args[1]);
 
-    if (a.min_value < 0 || b.min_value < 0) {
-      // If either operand can negative, we may run into undefined
-      // behavior for some targets.  In these cases, avoid making any
-      // assumptions about the result.
+    if (a.min_value < 0 || !ValidShiftCounts(b, op->dtype)) {
       return Everything(op->dtype);
     }
 
@@ -492,6 +495,7 @@ class ConstIntBoundAnalyzer::Impl
   Entry VisitRightShift(const CallNode* op) {
     Entry a = VisitExpr(op->args[0]);
     Entry b = VisitExpr(op->args[1]);
+    if (!ValidShiftCounts(b, op->dtype)) return Everything(op->dtype);
     return BinaryOpBoundary(a, b, InfAwareRightShift);
   }
 

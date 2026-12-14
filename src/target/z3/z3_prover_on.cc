@@ -902,47 +902,32 @@ private:
     return z3::bv2int(~AsBits(a, op->dtype.bits()), op->dtype.is_int());
   }
 
-  /// @brief Helper function to visit shift operations
-  z3::expr VisitShiftOp(z3::expr(*op_func)(const z3::expr &, const z3::expr &), const CallNode *op) {
-    if (op->args.size() != 2) {
-      LOG(FATAL) << "Shift operation expects 2 arguments, got " << op->args.size();
-      TVM_FFI_UNREACHABLE();
-    }
-
-    const PrimExpr &a = op->args[0];
-    const PrimExpr &b = op->args[1];
-
-    // Shift operations require integer types for both operands
-    if (IsValidDType(a->dtype) && IsValidDType(b->dtype)) {
-      z3::expr a_expr = VisitInt(a);
-      unsigned bit_width = std::max(a.dtype().bits(), b.dtype().bits());
-      const bool is_signed_right_shift =
-          op->op.same_as(tirx::builtin::shift_right()) && a.dtype().is_int();
-      const int64_t* shift_amount = as_const_int(b);
-      const bool has_valid_const_shift =
-          shift_amount && 0 <= *shift_amount && *shift_amount < bit_width;
-      if (is_signed_right_shift && has_valid_const_shift && bit_width <= 64) {
-        // Both powers of two fit in uint64_t. Wrap the unbounded input to its
-        // signed value before dividing to model an arithmetic right shift.
-        z3::expr half_range = ctx->int_val(uint64_t{1} << (bit_width - 1));
-        z3::expr signed_value = z3::mod(a_expr + half_range, 2 * half_range) - half_range;
-        return signed_value / ctx->int_val(uint64_t{1} << *shift_amount);
-      }
-
-      // Rely on Z3's native bit-vector shift semantics. Do not add unscoped
-      // assertions such as `b_expr >= 0` to `solver`: CanProve evaluates
-      // queries without push/pop, so mutating `solver` here would permanently
-      // constrain `b` or contradict an outer scope.
-      z3::expr b_expr = VisitInt(b);
-      z3::expr a_bv = z3::int2bv(bit_width, a_expr);
-      z3::expr b_bv = z3::int2bv(bit_width, b_expr);
-
-      // Perform the shift in bit-vector domain, then cast back to int.
-      z3::expr result_bv = op_func(a_bv, b_bv);
-      return z3::bv2int(result_bv, true);
-    } else {
+  z3::expr VisitShiftOp(Z3BinOp op_func, const CallNode* op) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 2);
+    const PrimExpr& a = op->args[0];
+    const PrimExpr& b = op->args[1];
+    if (!IsBitOperand(a.dtype()) || !IsBitOperand(b.dtype()) || !IsBitOperand(op->dtype)) {
       return Create(op);
     }
+    int width = op->dtype.bits();
+    bool right = op->op.same_as(tirx::builtin::shift_right());
+    const int64_t* amount = as_const_int(b);
+    bool valid = amount && 0 <= *amount && *amount < width;
+    if (right && op->dtype.is_int() && valid && a.dtype() == op->dtype) {
+      // Preserve the integer fast path for constant arithmetic right shifts.
+      z3::expr half = ctx->int_val(uint64_t{1} << (width - 1));
+      z3::expr value = z3::mod(VisitInt(a) + half, 2 * half) - half;
+      return value / ctx->int_val(uint64_t{1} << *amount);
+    }
+    z3::expr lhs = AsBits(a, width);
+    z3::expr shift = VisitInt(b);
+    z3::expr rhs = z3::int2bv(width, shift);
+    bool logical = right && op->dtype.is_uint();
+    z3::expr bits = logical ? z3::lshr(lhs, rhs) : op_func(lhs, rhs);
+    z3::expr result = z3::bv2int(bits, op->dtype.is_int());
+    if (valid) return result;
+    // An undefined shift cannot rule out a path or constrain the shift count.
+    return z3::ite(shift >= 0 && shift < width, result, Create(op));
   }
 
   z3::expr VisitExprDefault_(const Object* op) override {
