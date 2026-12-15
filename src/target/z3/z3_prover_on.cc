@@ -125,6 +125,7 @@ public:
   void MemoPut(const PrimExpr &e, const z3::expr &ex) {
     auto [it, inserted] = memo_.emplace(e, 0);
     if (!inserted) return;  // already memoized: keep the existing entry
+    if (!memo_scopes_.empty()) memo_scopes_.back().entries.push_back(e);
     if (free_slots_.empty()) {
       it->second = z3_pool_.size();
       z3_pool_.emplace_back(ex);
@@ -179,7 +180,6 @@ public:
     // Until the first operation that actually needs the solver,
     // Bind/EnterConstraint only journal their arguments into scope_stack_.
     scope_stack_.push_back({});
-    scope_side_effects_.push_back({});
     // default timeout 5ms
     // Z3's implementation of timeout, when setting timeout T ms, it will stop at T - 1 ms
     // SetTimeoutMs(5);
@@ -214,9 +214,8 @@ public:
     // The constructor always sets a budget. UINT_MAX is also a valid explicit
     // budget; only zero requests unlimited resources.
     solver->set("rlimit", rlimit);
-    TVM_FFI_ICHECK_EQ(scope_side_effects_.size(), scope_stack_.size());
-    for (size_t si = 0; si < scope_stack_.size(); ++si) {
-      for (const Scope& s : scope_stack_[si]) {
+    for (const auto& scope : scope_stack_) {
+      for (const Scope& s : scope) {
         switch (s.kind) {
           case Scope::BindValue:
             ApplyBindValue(s.var, s.value);
@@ -225,7 +224,7 @@ public:
             ApplyBindRange(s.var, s.min, s.extent);
             break;
           case Scope::Constraint:
-            ApplyConstraint(s.constraint, s.is_assume, si);
+            ApplyConstraint(s.constraint, s.is_assume);
             break;
         }
       }
@@ -240,6 +239,7 @@ public:
     auto ref = ffi::GetRef<PrimExpr>(op);
     auto dtype = op->dtype;
     std::string name = ns.GetNewName(ref);
+    if (!memo_scopes_.empty()) memo_scopes_.back().names.push_back(name);
     /// TVM max_val can't handle uint64 max correctly, so we special case it here
     if(dtype.is_bool()) {
       return ctx->bool_const(name.c_str());
@@ -278,54 +278,50 @@ public:
   ///        to generate SMTLIB2 representation with comments
   std::vector<std::vector<Scope>> scope_stack_;
 
-  /// @brief Per-scope memoized side-effect exprs (parallel to scope_stack_).
-  /// An assume-mode constraint keeps the free variables it introduces in the
-  /// memo until its scope exits; the exit callback erases whatever this
-  /// stack's top holds, which stays correct whether the constraint was
-  /// translated when it was entered or later, during a deferred replay.
-  std::vector<std::vector<PrimExpr>> scope_side_effects_;
+  // Create() asserts the type range in the current solver frame. A cached
+  // expression can refer to any of those symbols, including through a child.
+  // Discard only entries created in the frame, keeping outer bindings intact.
+  struct MemoScope {
+    std::vector<PrimExpr> entries;
+    std::vector<std::string> names;
+  };
+  std::vector<MemoScope> memo_scopes_;
+
+  void PushScope() {
+    solver->push();
+    memo_scopes_.emplace_back();
+  }
+
+  void PopScope() {
+    solver->pop();
+    for (const auto& expr : memo_scopes_.back().entries) MemoErase(expr);
+    for (const auto& name : memo_scopes_.back().names) ns.used_names.erase(name);
+    memo_scopes_.pop_back();
+  }
 
   /// @brief Enter a constraint scope
   std::function<void()> EnterConstraint(const PrimExpr& constraint, bool is_assume=false) {
     if (!IsValidDType(constraint->dtype)) return nullptr;
     scope_stack_.push_back({});
     scope_stack_.back().push_back(Scope{Scope::Constraint, Var(), PrimExpr(), PrimExpr(), PrimExpr(), constraint, is_assume});
-    scope_side_effects_.push_back({});
-    if (solver) {
-      ApplyConstraint(constraint, is_assume, scope_side_effects_.size() - 1);
-    }
-    // Exit callback: scopes leave LIFO, so the stack tops are this scope's.
-    // If the solver materialized while the scope was live, the replay pushed
-    // a frame for it (and recorded any assume-kept side effects), so the pop
-    // and the memo erasure below stay balanced either way.
+    if (solver) ApplyConstraint(constraint, is_assume);
     return [this]() {
-      if (solver) solver->pop();
-      for (const auto& expr : scope_side_effects_.back()) {
-        MemoErase(expr);
-      }
-      scope_side_effects_.pop_back();
+      if (solver) PopScope();
       scope_stack_.pop_back();
     };
   }
 
-  /// @brief Translate a constraint into the solver (push + assert). Assume
-  /// mode keeps introduced free vars memoized for the scope's lifetime by
-  /// parking them in scope_side_effects_[scope_index].
-  void ApplyConstraint(const PrimExpr& constraint, bool is_assume, size_t scope_index) {
-    solver->push();
-    this->is_assume = is_assume;
+  void ApplyConstraint(const PrimExpr& constraint, bool assume) {
+    PushScope();
+    is_assume = assume;
     solver->add(VisitBool(constraint));
-    this->is_assume = false;
-    auto side_effect_exprs = std::move(side_effect_exprs_);
-    side_effect_exprs_.clear();
-    if(is_assume) {
-      auto& keep = scope_side_effects_[scope_index];
-      keep.insert(keep.end(), side_effect_exprs.begin(), side_effect_exprs.end());
-    } else {
-      for(const auto & expr: side_effect_exprs) {
-        MemoErase(expr);
-      }
+    is_assume = false;
+    // Assume keeps its bindings until PopScope. Other side effects are
+    // local to the translation of this one constraint.
+    if (!assume) {
+      for (const auto& expr : side_effect_exprs_) MemoErase(expr);
     }
+    side_effect_exprs_.clear();
   }
 
   /// @brief Check trivil bad cases, return true if the expr is a bad case
@@ -387,12 +383,6 @@ public:
 
   /// @brief Binded
   /// @brief Bind a variable to a value or a range
-  /// A bind journaled inside a live constraint scope is dropped with that
-  /// scope. The eager path differed only cosmetically: it kept the var's
-  /// memo translation after the scope's solver frame (and with it the
-  /// var's range asserts) was popped, leaving an unconstrained placeholder
-  /// -- observably the same as translating the var as a fresh free
-  /// variable on demand, which is what a later query on the journal does.
   void Bind(const Var & var, const PrimExpr & value, bool allow_override = false) {
     if (!IsValidDType(var->dtype)) return;
     scope_stack_.back().push_back(Scope{
@@ -447,6 +437,8 @@ public:
   }
 
   void CopyFrom(const Self & other_) {
+    // A clone snapshots the active assertions as its root frame.
+    memo_scopes_.clear();
     if (!other_.solver) {
       // The source has not materialized: its entire Z3 state is the journal.
       // Copy it and stay lazy; a later Materialize on this clone rebuilds
@@ -459,7 +451,6 @@ public:
       side_effect_exprs_.clear();
       ctx = other_.ctx;
       scope_stack_ = other_.scope_stack_;
-      scope_side_effects_.assign(scope_stack_.size(), {});
       timeout_ms = other_.timeout_ms;
       rlimit = other_.rlimit;
       return;
@@ -491,7 +482,6 @@ public:
     SetRLimit(other_.rlimit);
     // Copy the scope stack, which contains comments for SMTLIB2 generation.
     scope_stack_ = other_.scope_stack_;
-    scope_side_effects_ = other_.scope_side_effects_;
   }
 
   /// @brief Set timeout in milliseconds
@@ -544,10 +534,10 @@ public:
     ss << "(set-option :timeout " << timeout_ms << ")\n";
     AddScopeDebugMsg(ss);
     ss << "; Trying to prove: " << expr << "\n";
-    solver->push();
+    PushScope();
     solver->add(!ConvertBool(expr));
     ss << solver->to_smt2();
-    solver->pop();
+    PopScope();
     return ss.str();
   }
 
@@ -562,7 +552,7 @@ public:
   ffi::String GetModel(const PrimExpr & expr) {
     Materialize();
     solver->set("model", true);
-    solver->push();
+    PushScope();
     solver->add(!ConvertBool(expr));
     auto result = solver->check();
     ffi::String model_str;
@@ -579,7 +569,7 @@ public:
       }
       model_str = ss.str();
     }
-    solver->pop();
+    PopScope();
     solver->set("model", false);
     return model_str;
   }
@@ -604,7 +594,7 @@ public:
 
     Materialize();
     solver->set("model", true);
-    solver->push();
+    PushScope();
 
     // Convert the TVM variable to Z3 expression
     z3::expr z3_var = VisitInt(var);
@@ -637,7 +627,7 @@ public:
       solver->add(z3_var != ctx->int_val(val));
     }
 
-    solver->pop();
+    PopScope();
     solver->set("model", false);
 
     // Clear any side effects from visiting the variable

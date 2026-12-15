@@ -266,6 +266,37 @@ def test_z3_other_bit_masks_use_bitvectors(dtype, mask):
     assert "bvand" in analyzer.get_smtlib2(masked == 0)
 
 
+def test_z3_type_bounds_survive_scope_exit():
+    analyzer = tvm.arith.Analyzer()
+    if analyzer.get_smtlib2() == "; Z3 Prover is disabled.":
+        pytest.skip("Z3 support is disabled")
+    z3 = pytest.importorskip("z3")
+
+    def check(goal, expected):
+        solver = z3.Solver()
+        solver.from_string(analyzer.get_smtlib2(goal))
+        assert solver.check() == expected
+
+    x = tirx.Var("x", "uint8")
+    limit = tirx.const(255, "uint8")
+    # A temporary SMT dump must not leave the cached comparison without
+    # the type constraint that made it valid.
+    check(x <= limit, z3.unsat)
+    check(x <= limit, z3.unsat)
+
+    y = tirx.Var("y", "uint8")
+    mid = tirx.const(128, "uint8")
+    with analyzer.constraint_scope(y < mid):
+        check(y < mid, z3.unsat)
+        with analyzer.constraint_scope(x < mid):
+            check(x < mid, z3.unsat)
+        check(y < mid, z3.unsat)
+        check(x < mid, z3.sat)
+    with analyzer.constraint_scope(y >= mid):
+        check(y < mid, z3.sat)
+        check(y <= limit, z3.unsat)
+
+
 def test_z3_shift_does_not_poison_solver():
     analyzer = tvm.arith.Analyzer()
     if analyzer.get_smtlib2() == "; Z3 Prover is disabled.":
