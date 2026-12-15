@@ -272,6 +272,17 @@ class TestSelectBound(BaseCompare):
     )
 
 
+def test_shift_counts_outside_the_operand_width():
+    x, shift = tvm.tirx.Var("x", "int32"), tvm.tirx.Var("shift", "int32")
+    for bounds in [(-1, 2), (31, 32), (0, 2**31 - 1)]:
+        analyzer = tvm.arith.Analyzer()
+        analyzer.update(x, ConstIntBound(1, 4))
+        analyzer.update(shift, ConstIntBound(*bounds))
+        for expr in (x << shift, x >> shift):
+            result = analyzer.const_int_bound(expr)
+            assert (result.min_value, result.max_value) == (-(2**31), 2**31 - 1)
+
+
 class TestShiftAndBound(BaseCompare):
     x, y = tvm.tirx.Var("x", "int32"), tvm.tirx.Var("y", "int32")
 

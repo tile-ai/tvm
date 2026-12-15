@@ -125,6 +125,7 @@ public:
   void MemoPut(const PrimExpr &e, const z3::expr &ex) {
     auto [it, inserted] = memo_.emplace(e, 0);
     if (!inserted) return;  // already memoized: keep the existing entry
+    if (!memo_scopes_.empty()) memo_scopes_.back().entries.push_back(e);
     if (free_slots_.empty()) {
       it->second = z3_pool_.size();
       z3_pool_.emplace_back(ex);
@@ -179,7 +180,6 @@ public:
     // Until the first operation that actually needs the solver,
     // Bind/EnterConstraint only journal their arguments into scope_stack_.
     scope_stack_.push_back({});
-    scope_side_effects_.push_back({});
     // default timeout 5ms
     // Z3's implementation of timeout, when setting timeout T ms, it will stop at T - 1 ms
     // SetTimeoutMs(5);
@@ -214,9 +214,8 @@ public:
     // The constructor always sets a budget. UINT_MAX is also a valid explicit
     // budget; only zero requests unlimited resources.
     solver->set("rlimit", rlimit);
-    TVM_FFI_ICHECK_EQ(scope_side_effects_.size(), scope_stack_.size());
-    for (size_t si = 0; si < scope_stack_.size(); ++si) {
-      for (const Scope& s : scope_stack_[si]) {
+    for (const auto& scope : scope_stack_) {
+      for (const Scope& s : scope) {
         switch (s.kind) {
           case Scope::BindValue:
             ApplyBindValue(s.var, s.value);
@@ -225,7 +224,7 @@ public:
             ApplyBindRange(s.var, s.min, s.extent);
             break;
           case Scope::Constraint:
-            ApplyConstraint(s.constraint, s.is_assume, si);
+            ApplyConstraint(s.constraint, s.is_assume);
             break;
         }
       }
@@ -240,13 +239,16 @@ public:
     auto ref = ffi::GetRef<PrimExpr>(op);
     auto dtype = op->dtype;
     std::string name = ns.GetNewName(ref);
-    /// TVM max_val can't handle uint64 max correctly, so we special case it here
+    if (!memo_scopes_.empty()) memo_scopes_.back().names.push_back(name);
     if(dtype.is_bool()) {
       return ctx->bool_const(name.c_str());
     }
     else {
       z3::expr e = ctx->int_const(name.c_str());
-      if(dtype.is_uint() && dtype.bits() == 64) {
+      // IntImm cannot represent both endpoints for these widths.
+      if (!HasNativeWidth(dtype)) {
+        if (dtype.is_uint()) solver->add(e >= 0);
+      } else if (dtype.is_uint() && dtype.bits() == 64) {
         solver->add(ctx->int_val(0) <= e && e <= ctx->int_val((uint64_t)UINT64_MAX));
       } else {
         auto min_val = Downcast<IntImm>(min_value(dtype))->value;
@@ -278,54 +280,50 @@ public:
   ///        to generate SMTLIB2 representation with comments
   std::vector<std::vector<Scope>> scope_stack_;
 
-  /// @brief Per-scope memoized side-effect exprs (parallel to scope_stack_).
-  /// An assume-mode constraint keeps the free variables it introduces in the
-  /// memo until its scope exits; the exit callback erases whatever this
-  /// stack's top holds, which stays correct whether the constraint was
-  /// translated when it was entered or later, during a deferred replay.
-  std::vector<std::vector<PrimExpr>> scope_side_effects_;
+  // Create() asserts the type range in the current solver frame. A cached
+  // expression can refer to any of those symbols, including through a child.
+  // Discard only entries created in the frame, keeping outer bindings intact.
+  struct MemoScope {
+    std::vector<PrimExpr> entries;
+    std::vector<std::string> names;
+  };
+  std::vector<MemoScope> memo_scopes_;
+
+  void PushScope() {
+    solver->push();
+    memo_scopes_.emplace_back();
+  }
+
+  void PopScope() {
+    solver->pop();
+    for (const auto& expr : memo_scopes_.back().entries) MemoErase(expr);
+    for (const auto& name : memo_scopes_.back().names) ns.used_names.erase(name);
+    memo_scopes_.pop_back();
+  }
 
   /// @brief Enter a constraint scope
   std::function<void()> EnterConstraint(const PrimExpr& constraint, bool is_assume=false) {
     if (!IsValidDType(constraint->dtype)) return nullptr;
     scope_stack_.push_back({});
     scope_stack_.back().push_back(Scope{Scope::Constraint, Var(), PrimExpr(), PrimExpr(), PrimExpr(), constraint, is_assume});
-    scope_side_effects_.push_back({});
-    if (solver) {
-      ApplyConstraint(constraint, is_assume, scope_side_effects_.size() - 1);
-    }
-    // Exit callback: scopes leave LIFO, so the stack tops are this scope's.
-    // If the solver materialized while the scope was live, the replay pushed
-    // a frame for it (and recorded any assume-kept side effects), so the pop
-    // and the memo erasure below stay balanced either way.
+    if (solver) ApplyConstraint(constraint, is_assume);
     return [this]() {
-      if (solver) solver->pop();
-      for (const auto& expr : scope_side_effects_.back()) {
-        MemoErase(expr);
-      }
-      scope_side_effects_.pop_back();
+      if (solver) PopScope();
       scope_stack_.pop_back();
     };
   }
 
-  /// @brief Translate a constraint into the solver (push + assert). Assume
-  /// mode keeps introduced free vars memoized for the scope's lifetime by
-  /// parking them in scope_side_effects_[scope_index].
-  void ApplyConstraint(const PrimExpr& constraint, bool is_assume, size_t scope_index) {
-    solver->push();
-    this->is_assume = is_assume;
+  void ApplyConstraint(const PrimExpr& constraint, bool assume) {
+    PushScope();
+    is_assume = assume;
     solver->add(VisitBool(constraint));
-    this->is_assume = false;
-    auto side_effect_exprs = std::move(side_effect_exprs_);
-    side_effect_exprs_.clear();
-    if(is_assume) {
-      auto& keep = scope_side_effects_[scope_index];
-      keep.insert(keep.end(), side_effect_exprs.begin(), side_effect_exprs.end());
-    } else {
-      for(const auto & expr: side_effect_exprs) {
-        MemoErase(expr);
-      }
+    is_assume = false;
+    // Assume keeps its bindings until PopScope. Other side effects are
+    // local to the translation of this one constraint.
+    if (!assume) {
+      for (const auto& expr : side_effect_exprs_) MemoErase(expr);
     }
+    side_effect_exprs_.clear();
   }
 
   /// @brief Check trivil bad cases, return true if the expr is a bad case
@@ -387,12 +385,6 @@ public:
 
   /// @brief Binded
   /// @brief Bind a variable to a value or a range
-  /// A bind journaled inside a live constraint scope is dropped with that
-  /// scope. The eager path differed only cosmetically: it kept the var's
-  /// memo translation after the scope's solver frame (and with it the
-  /// var's range asserts) was popped, leaving an unconstrained placeholder
-  /// -- observably the same as translating the var as a fresh free
-  /// variable on demand, which is what a later query on the journal does.
   void Bind(const Var & var, const PrimExpr & value, bool allow_override = false) {
     if (!IsValidDType(var->dtype)) return;
     scope_stack_.back().push_back(Scope{
@@ -447,6 +439,8 @@ public:
   }
 
   void CopyFrom(const Self & other_) {
+    // A clone snapshots the active assertions as its root frame.
+    memo_scopes_.clear();
     if (!other_.solver) {
       // The source has not materialized: its entire Z3 state is the journal.
       // Copy it and stay lazy; a later Materialize on this clone rebuilds
@@ -459,7 +453,6 @@ public:
       side_effect_exprs_.clear();
       ctx = other_.ctx;
       scope_stack_ = other_.scope_stack_;
-      scope_side_effects_.assign(scope_stack_.size(), {});
       timeout_ms = other_.timeout_ms;
       rlimit = other_.rlimit;
       return;
@@ -491,7 +484,6 @@ public:
     SetRLimit(other_.rlimit);
     // Copy the scope stack, which contains comments for SMTLIB2 generation.
     scope_stack_ = other_.scope_stack_;
-    scope_side_effects_ = other_.scope_side_effects_;
   }
 
   /// @brief Set timeout in milliseconds
@@ -544,10 +536,10 @@ public:
     ss << "(set-option :timeout " << timeout_ms << ")\n";
     AddScopeDebugMsg(ss);
     ss << "; Trying to prove: " << expr << "\n";
-    solver->push();
+    PushScope();
     solver->add(!ConvertBool(expr));
     ss << solver->to_smt2();
-    solver->pop();
+    PopScope();
     return ss.str();
   }
 
@@ -562,7 +554,7 @@ public:
   ffi::String GetModel(const PrimExpr & expr) {
     Materialize();
     solver->set("model", true);
-    solver->push();
+    PushScope();
     solver->add(!ConvertBool(expr));
     auto result = solver->check();
     ffi::String model_str;
@@ -579,7 +571,7 @@ public:
       }
       model_str = ss.str();
     }
-    solver->pop();
+    PopScope();
     solver->set("model", false);
     return model_str;
   }
@@ -604,7 +596,7 @@ public:
 
     Materialize();
     solver->set("model", true);
-    solver->push();
+    PushScope();
 
     // Convert the TVM variable to Z3 expression
     z3::expr z3_var = VisitInt(var);
@@ -637,7 +629,7 @@ public:
       solver->add(z3_var != ctx->int_val(val));
     }
 
-    solver->pop();
+    PopScope();
     solver->set("model", false);
 
     // Clear any side effects from visiting the variable
@@ -775,15 +767,25 @@ private:
     }
     return VisitExpr(op->body);
   }
-  z3::expr VisitExpr_(const CastNode * op) override {
-    // if the inner dtype is valid, we just visit it
-    if (IsValidDType(op->value->dtype) && IsValidDType(op->dtype)) {
-      return VisitInt(op->value);
-    } else {
-      // otherwise, we create a new free z3 variable
-      return Create(op);
+  static bool HasNativeWidth(DataType dtype) { return dtype.bits() > 0 && dtype.bits() <= 64; }
+
+  z3::expr VisitExpr_(const CastNode* op) override {
+    DataType from = op->value.dtype(), to = op->dtype;
+    if (!IsValidDType(from) || !IsValidDType(to)) return Create(op);
+    if (to.is_bool()) return VisitBool(op->value);
+    if (!HasNativeWidth(from) || !HasNativeWidth(to)) return Create(op);
+
+    z3::expr value = VisitInt(op->value);
+    // Only domain-preserving conversions are identities over Z3 integers.
+    if (from.is_bool() || (from.is_uint() == to.is_uint() && from.bits() <= to.bits()) ||
+        (from.is_uint() && to.is_int() && from.bits() < to.bits())) {
+      return value;
     }
+    z3::expr half = ctx->int_val(uint64_t{1} << (to.bits() - 1));
+    z3::expr modulus = half + half;
+    return to.is_uint() ? z3::mod(value, modulus) : z3::mod(value + half, modulus) - half;
   }
+
   z3::expr VisitExpr_(const VarNode *op) override {
     return Create(op);
   }
@@ -857,95 +859,75 @@ private:
     uint64_t modulus = static_cast<uint64_t>(*imm) + 1;
     if ((modulus & (modulus - 1)) != 0) return std::nullopt;
 
-    // The bit-vector path interprets its result as signed. When the mask
-    // clears the sign bit, x & (2^k - 1) equals x mod 2^k even for negative x.
+    // If the mask clears the result sign bit, x & (2^k - 1) equals
+    // x mod 2^k for either signedness, even for negative x.
     if (modulus > (uint64_t{1} << (bit_width - 1))) return std::nullopt;
     return z3::mod(VisitInt(value), ctx->int_val(modulus));
   }
 
-  /// @brief Helper function to visit binary bitwise operations
-  z3::expr VisitBitwiseOp(z3::expr(*op_func)(const z3::expr &, const z3::expr &), const CallNode *op) {
-    if (op->args.size() != 2) {
-      LOG(FATAL) << "Binary bitwise operation expects 2 arguments, got " << op->args.size();
-      TVM_FFI_UNREACHABLE();
-    }
+  static bool IsBitOperand(DataType dtype) { return IsValidDType(dtype) && HasNativeWidth(dtype); }
 
-    const PrimExpr &a = op->args[0];
-    const PrimExpr &b = op->args[1];
-    unsigned bit_width = std::max(op->args[0].dtype().bits(), op->args[1].dtype().bits());
-
-    if (IsValidDType(a->dtype) && IsValidDType(b->dtype)) {
-      if (op->op.same_as(tirx::builtin::bitwise_and())) {
-        if (auto masked = TryLowBitMask(a, b, bit_width)) return *masked;
-        if (auto masked = TryLowBitMask(b, a, bit_width)) return *masked;
-      }
-      return z3::bv2int(op_func(z3::int2bv(bit_width, VisitInt(a)), z3::int2bv(bit_width, VisitInt(b))), true);
-    } else {
-      return Create(op);
-    }
+  // Operate at the result width. Preserve the operand sign when extending a
+  // narrower input, even if the preceding integer arithmetic overflowed.
+  z3::expr AsBits(const PrimExpr& operand, unsigned width) {
+    unsigned bits = operand.dtype().bits();
+    z3::expr value = VisitInt(operand);
+    if (bits >= width) return z3::int2bv(width, value);
+    z3::expr narrow = z3::int2bv(bits, value);
+    return operand.dtype().is_int() ? z3::sext(narrow, width - bits)
+                                    : z3::zext(narrow, width - bits);
   }
 
-  /// @brief Helper function to visit unary bitwise not operation
-  z3::expr VisitBitwiseNotOp(const CallNode *op) {
-    if (op->args.size() != 1) {
-      LOG(FATAL) << "Bitwise not operation expects 1 argument, got " << op->args.size();
-      TVM_FFI_UNREACHABLE();
-    }
-
-    const PrimExpr &a = op->args[0];
-
-    if (IsValidDType(a->dtype)) {
-      // Cast integer to bit-vector, apply bitwise not, then cast back.
-      unsigned bit_width = a.dtype().bits();
-      z3::expr a_int = VisitInt(a);
-      z3::expr a_bv = z3::int2bv(bit_width, a_int);
-      return z3::bv2int(~a_bv, true);
-    } else {
+  z3::expr VisitBitwiseOp(Z3BinOp op_func, const CallNode* op) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 2);
+    const PrimExpr& a = op->args[0];
+    const PrimExpr& b = op->args[1];
+    if (!IsBitOperand(a.dtype()) || !IsBitOperand(b.dtype()) || !IsBitOperand(op->dtype)) {
       return Create(op);
     }
+    unsigned width = op->dtype.bits();
+    if (op->op.same_as(tirx::builtin::bitwise_and())) {
+      if (auto masked = TryLowBitMask(a, b, width)) return *masked;
+      if (auto masked = TryLowBitMask(b, a, width)) return *masked;
+    }
+    z3::expr lhs = AsBits(a, width);
+    z3::expr rhs = AsBits(b, width);
+    return z3::bv2int(op_func(lhs, rhs), op->dtype.is_int());
   }
 
-  /// @brief Helper function to visit shift operations
-  z3::expr VisitShiftOp(z3::expr(*op_func)(const z3::expr &, const z3::expr &), const CallNode *op) {
-    if (op->args.size() != 2) {
-      LOG(FATAL) << "Shift operation expects 2 arguments, got " << op->args.size();
-      TVM_FFI_UNREACHABLE();
-    }
+  z3::expr VisitBitwiseNotOp(const CallNode* op) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 1);
+    const PrimExpr& a = op->args[0];
+    if (!IsBitOperand(a.dtype()) || !IsBitOperand(op->dtype)) return Create(op);
+    return z3::bv2int(~AsBits(a, op->dtype.bits()), op->dtype.is_int());
+  }
 
-    const PrimExpr &a = op->args[0];
-    const PrimExpr &b = op->args[1];
-
-    // Shift operations require integer types for both operands
-    if (IsValidDType(a->dtype) && IsValidDType(b->dtype)) {
-      z3::expr a_expr = VisitInt(a);
-      unsigned bit_width = std::max(a.dtype().bits(), b.dtype().bits());
-      const bool is_signed_right_shift =
-          op->op.same_as(tirx::builtin::shift_right()) && a.dtype().is_int();
-      const int64_t* shift_amount = as_const_int(b);
-      const bool has_valid_const_shift =
-          shift_amount && 0 <= *shift_amount && *shift_amount < bit_width;
-      if (is_signed_right_shift && has_valid_const_shift && bit_width <= 64) {
-        // Both powers of two fit in uint64_t. Wrap the unbounded input to its
-        // signed value before dividing to model an arithmetic right shift.
-        z3::expr half_range = ctx->int_val(uint64_t{1} << (bit_width - 1));
-        z3::expr signed_value = z3::mod(a_expr + half_range, 2 * half_range) - half_range;
-        return signed_value / ctx->int_val(uint64_t{1} << *shift_amount);
-      }
-
-      // Rely on Z3's native bit-vector shift semantics. Do not add unscoped
-      // assertions such as `b_expr >= 0` to `solver`: CanProve evaluates
-      // queries without push/pop, so mutating `solver` here would permanently
-      // constrain `b` or contradict an outer scope.
-      z3::expr b_expr = VisitInt(b);
-      z3::expr a_bv = z3::int2bv(bit_width, a_expr);
-      z3::expr b_bv = z3::int2bv(bit_width, b_expr);
-
-      // Perform the shift in bit-vector domain, then cast back to int.
-      z3::expr result_bv = op_func(a_bv, b_bv);
-      return z3::bv2int(result_bv, true);
-    } else {
+  z3::expr VisitShiftOp(Z3BinOp op_func, const CallNode* op) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 2);
+    const PrimExpr& a = op->args[0];
+    const PrimExpr& b = op->args[1];
+    if (!IsBitOperand(a.dtype()) || !IsBitOperand(b.dtype()) || !IsBitOperand(op->dtype)) {
       return Create(op);
     }
+    int width = op->dtype.bits();
+    bool right = op->op.same_as(tirx::builtin::shift_right());
+    const int64_t* amount = as_const_int(b);
+    bool valid = amount && 0 <= *amount && *amount < width;
+    if (right && op->dtype.is_int() && valid && a.dtype() == op->dtype) {
+      // Preserve the integer fast path for constant arithmetic right shifts.
+      z3::expr half = ctx->int_val(uint64_t{1} << (width - 1));
+      z3::expr value = z3::mod(VisitInt(a) + half, 2 * half) - half;
+      return value / ctx->int_val(uint64_t{1} << *amount);
+    }
+    z3::expr lhs = AsBits(a, width);
+    z3::expr shift = VisitInt(b);
+    z3::expr rhs = z3::int2bv(width, shift);
+    bool logical = right && op->dtype.is_uint();
+    z3::expr bits = logical ? z3::lshr(lhs, rhs) : op_func(lhs, rhs);
+    z3::expr result = z3::bv2int(bits, op->dtype.is_int());
+    if (valid) return result;
+    // An undefined shift cannot rule out a path or constrain the shift count.
+    return z3::ite(shift >= 0 && shift < width, result, Create(op));
   }
 
   z3::expr VisitExprDefault_(const Object* op) override {

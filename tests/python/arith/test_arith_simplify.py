@@ -266,6 +266,37 @@ def test_z3_other_bit_masks_use_bitvectors(dtype, mask):
     assert "bvand" in analyzer.get_smtlib2(masked == 0)
 
 
+def test_z3_type_bounds_survive_scope_exit():
+    analyzer = tvm.arith.Analyzer()
+    if analyzer.get_smtlib2() == "; Z3 Prover is disabled.":
+        pytest.skip("Z3 support is disabled")
+    z3 = pytest.importorskip("z3")
+
+    def check(goal, expected):
+        solver = z3.Solver()
+        solver.from_string(analyzer.get_smtlib2(goal))
+        assert solver.check() == expected
+
+    x = tirx.Var("x", "uint8")
+    limit = tirx.const(255, "uint8")
+    # A temporary SMT dump must not leave the cached comparison without
+    # the type constraint that made it valid.
+    check(x <= limit, z3.unsat)
+    check(x <= limit, z3.unsat)
+
+    y = tirx.Var("y", "uint8")
+    mid = tirx.const(128, "uint8")
+    with analyzer.constraint_scope(y < mid):
+        check(y < mid, z3.unsat)
+        with analyzer.constraint_scope(x < mid):
+            check(x < mid, z3.unsat)
+        check(y < mid, z3.unsat)
+        check(x < mid, z3.sat)
+    with analyzer.constraint_scope(y >= mid):
+        check(y < mid, z3.sat)
+        check(y <= limit, z3.unsat)
+
+
 def test_z3_shift_does_not_poison_solver():
     analyzer = tvm.arith.Analyzer()
     if analyzer.get_smtlib2() == "; Z3 Prover is disabled.":
@@ -283,6 +314,135 @@ def test_z3_shift_does_not_poison_solver():
     with analyzer.constraint_scope(b == -1):
         analyzer.can_prove(tirx.shift_left(a, b) == 0)
         assert not analyzer.can_prove(a == a + 1)
+
+
+@pytest.fixture
+def z3_proof():
+    analyzer = tvm.arith.Analyzer()
+    if analyzer.get_smtlib2() == "; Z3 Prover is disabled.":
+        pytest.skip("Z3 support is disabled")
+    z3 = pytest.importorskip("z3")
+
+    def prove(expr):
+        solver = z3.Solver()
+        solver.from_string(analyzer.get_smtlib2(expr))
+        result = solver.check()
+        assert result != z3.unknown, solver.reason_unknown()
+        return result == z3.unsat
+
+    return analyzer, prove
+
+
+def test_z3_cast_to_bool_is_nonzero(z3_proof):
+    analyzer, prove = z3_proof
+    i = tirx.Var("i", "int32")
+    remainder = tirx.truncmod(i, 4)
+    with analyzer.constraint_scope(tirx.Cast("bool", remainder)):
+        assert not prove(remainder == 1)
+        assert prove(remainder != 0)
+
+
+def test_z3_integer_cast_wraps(z3_proof):
+    analyzer, prove = z3_proof
+    i = tirx.Var("i", "int32")
+    j = tirx.Var("j", "int64")
+    small = tirx.Var("small", "int16")
+    assert not prove(i.astype("int8").astype("int32") == i)
+    assert not prove(i.astype("uint8").astype("int32") == i)
+    with analyzer.constraint_scope(i == -1):
+        assert prove(i.astype("uint32") == tirx.const(2**32 - 1, "uint32"))
+        assert not prove(i.astype("uint32") < tirx.const(256, "uint32"))
+    with analyzer.constraint_scope(j == -1):
+        assert not prove(j.astype("uint64") < tirx.const(256, "uint64"))
+        assert prove(j.astype("uint64") > tirx.const(2**32, "uint64"))
+    assert prove(small.astype("int32") == small)
+    assert prove(i.astype("int64") == i)
+
+
+def test_z3_unsupported_width_casts_are_conservative(z3_proof):
+    analyzer, prove = z3_proof
+    x = tirx.Var("x", "int32")
+    wide = tirx.Var("wide", "uint128")
+    with analyzer.constraint_scope(x == 1):
+        assert not prove(tirx.Cast("int65", x) == tirx.const(0, "int65"))
+        assert not prove(tirx.Cast("uint128", x) == tirx.const(0, "uint128"))
+    with analyzer.constraint_scope(wide == tirx.const(0, "uint128")):
+        assert not prove(tirx.Cast("int32", wide) == 1)
+
+
+def test_z3_bitwise_result_signedness(z3_proof):
+    analyzer, prove = z3_proof
+    for dtype in ["uint8", "uint32"]:
+        x = tirx.Var("x_" + dtype, dtype)
+        with analyzer.constraint_scope(x < tirx.const(2, dtype)):
+            inverted = tirx.bitwise_not(x)
+            assert prove(inverted >= tirx.const(0, dtype))
+            assert not prove(inverted < tirx.const(100, dtype))
+
+    signed = tirx.Var("signed", "int8")
+    masked = tirx.Call(
+        "int8", tvm.ir.Op.get("tirx.bitwise_and"), [signed, tirx.const(255, "int32")]
+    )
+    with analyzer.constraint_scope(signed == tirx.const(-1, "int8")):
+        assert prove(masked == tirx.const(-1, "int8"))
+
+
+def test_z3_logical_right_shift(z3_proof):
+    analyzer, prove = z3_proof
+    x = tirx.Var("x", "uint8")
+    with analyzer.constraint_scope(x < tirx.const(128, "uint8")):
+        assert prove(tirx.bitwise_or(x, tirx.const(128, "uint8")) >= tirx.const(128, "uint8"))
+    with analyzer.constraint_scope(x >= tirx.const(128, "uint8")):
+        shifted = tirx.shift_right(x, tirx.const(1, "uint8"))
+        assert prove(shifted >= tirx.const(64, "uint8"))
+        assert prove(shifted < tirx.const(128, "uint8"))
+
+    mixed = tirx.Call(
+        "uint8",
+        tvm.ir.Op.get("tirx.shift_left"),
+        [tirx.const(255, "uint8"), tirx.const(1, "int32")],
+    )
+    assert prove(mixed == tirx.const(254, "uint8"))
+    signed = tirx.Var("signed", "int32")
+    with analyzer.constraint_scope(tirx.And(signed >= 0, signed < 2)):
+        assert prove(tirx.bitwise_not(signed) < 0)
+
+    narrow = tirx.Var("narrow", "int8")
+    mixed_signed = tirx.Call(
+        "int8",
+        tvm.ir.Op.get("tirx.shift_right"),
+        [narrow + tirx.const(1, "int8"), tirx.const(1, "int32")],
+    )
+    with analyzer.constraint_scope(narrow == 127):
+        assert prove(mixed_signed == tirx.const(-64, "int8"))
+
+
+def test_z3_wide_bitwise_operations_are_conservative(z3_proof):
+    _, prove = z3_proof
+    for dtype in ["int65", "uint128"]:
+        a = tirx.Var("a_" + dtype, dtype)
+        b = tirx.Var("b_" + dtype, dtype)
+        for operation in [tirx.bitwise_and, tirx.bitwise_not, tirx.shift_left]:
+            expr = operation(a) if operation is tirx.bitwise_not else operation(a, b)
+            assert not prove(expr == tirx.const(0, dtype))
+
+
+def test_z3_shift_amount_out_of_range_is_unconstrained(z3_proof):
+    analyzer, prove = z3_proof
+    a = tirx.Var("a", "int32")
+    b = tirx.Var("b", "int32")
+    s = tirx.Var("s", "int32")
+    m = tirx.Var("m", "int32")
+    shift = tirx.shift_left(a, s - 4)
+    with analyzer.constraint_scope(tirx.Or(s >= 4, shift != 0)):
+        assert not prove(s >= 4)
+        assert not prove(s != 3)
+    for amount in [-1, 32]:
+        with analyzer.constraint_scope(b == amount):
+            assert not prove(tirx.shift_left(a, b) == 0)
+    condition = tirx.Select(s < 4, tirx.const(True, "bool"), (m >> (s - 4)) & 1 == 1)
+    with analyzer.constraint_scope(condition):
+        assert not prove(s >= 4)
 
 
 def test_z3_truncdiv_truncmod_semantics():
