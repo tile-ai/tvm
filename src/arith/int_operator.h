@@ -24,7 +24,9 @@
 #ifndef TVM_ARITH_INT_OPERATOR_H_
 #define TVM_ARITH_INT_OPERATOR_H_
 
+#include <cstdint>
 #include <limits>
+#include <numeric>
 #include <utility>
 
 namespace tvm {
@@ -167,23 +169,20 @@ inline int64_t ExtendedEuclidean(int64_t a, int64_t b, int64_t* x, int64_t* y) {
 }
 
 /*!
- * \brief Take GCD of a and b.
+ * \brief Take GCD of a and b, or 1 if it is not representable.
  * \param a The first operand.
  * \param b The second operand.
  * \return The result.
  */
 inline int64_t ZeroAwareGCD(int64_t a, int64_t b) {
-  if (a < 0) a = -a;
-  if (b < 0) b = -b;
-  if (a < b) std::swap(a, b);
-  if (b == 0) return a;
-  // perform GCD (greatest common divisor)
-  // ax + by = gcd(a, b) z if a != 0, b != 0
-  while (a % b != 0) {
-    a = a % b;
-    std::swap(a, b);
-  }
-  return b;
+  auto magnitude = [](int64_t x) {
+    uint64_t bits = static_cast<uint64_t>(x);
+    return x < 0 ? 0 - bits : bits;
+  };
+  uint64_t gcd = std::gcd(magnitude(a), magnitude(b));
+  // A factor of 2^63 cannot be used as a positive int64 divisor.
+  // Fall back to the trivial common factor in that case.
+  return gcd > std::numeric_limits<int64_t>::max() ? 1 : static_cast<int64_t>(gcd);
 }
 
 /*!

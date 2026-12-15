@@ -316,5 +316,68 @@ def test_z3_truncdiv_truncmod_semantics():
         assert solver.check(inputs, z3.Not(expected)) == z3.unsat
 
 
+@pytest.mark.parametrize("dtype", ["int32", "int64"])
+def test_comparison_whose_difference_is_not_a_value_of_the_type(dtype):
+    """`x - y` is not always a value of the type of `x` and `y`: `x - min` is
+    not, as the negated minimum is not. The canonical simplifier stopped on
+    the literal of that constant, and the rewrite simplifier folded `0 - min`
+    to `min` and read `x - min` as negative. Such a pair is compared by the
+    bounds of its two sides."""
+    lowest = tirx.min_value(dtype)
+    x = tirx.Var("x", dtype)
+    i = tirx.Var("i", dtype)
+    analyzer = tvm.arith.Analyzer()
+    analyzer.bind(i, tvm.ir.Range.from_min_extent(tirx.const(0, dtype), tirx.const(8, dtype)))
+    for simplify in (analyzer.simplify, analyzer.rewrite_simplify, analyzer.canonical_simplify):
+        # Nothing is known of x: it may be the minimum.
+        for undecided in (
+            x != lowest,
+            x == lowest,
+            lowest != x,
+            lowest == x,
+            x > lowest,
+            lowest < x,
+        ):
+            assert not isinstance(simplify(undecided), tirx.IntImm), undecided
+        assert simplify(x < lowest).value == 0
+        # i is in [0, 8).
+        assert simplify(i != lowest).value == 1
+        assert simplify(i == lowest).value == 0
+        assert simplify(i * 3 + 5 > lowest).value == 1
+    for strength in (tvm.arith.ProofStrength.DEFAULT, tvm.arith.ProofStrength.SYMBOLIC_BOUND):
+        assert not analyzer.can_prove(x != lowest, strength)
+        assert not analyzer.can_prove(x > lowest, strength)
+        assert analyzer.can_prove(x >= lowest, strength)
+        assert analyzer.can_prove(i * 3 + 5 != lowest, strength)
+        assert analyzer.can_prove(i * 3 + 5 > lowest, strength)
+
+
+@pytest.mark.parametrize("dtype", ["int32", "int64"])
+def test_subtract_minimum_index(dtype):
+    """The difference fits, even though its constant offset cannot be negated."""
+    x = tirx.Var("x", dtype)
+    lowest = tirx.min_value(dtype)
+    analyzer = tvm.arith.Analyzer()
+    analyzer.bind(x, tvm.ir.Range.from_min_extent(tirx.const(-4, dtype), tirx.const(4, dtype)))
+    for diff in (x - lowest, (x + tirx.max_value(dtype)) - tirx.const(-1, dtype)):
+        for simplify in (analyzer.simplify, analyzer.rewrite_simplify, analyzer.canonical_simplify):
+            tvm.ir.assert_structural_equal(simplify(diff), diff)
+            assert simplify(diff < 0).value == 0
+            assert simplify(diff > 0).value == 1
+
+
+def test_comparison_of_sums_whose_constants_are_far_apart():
+    """The constant of `(i + c) - (j - c)` is outside int32 for a large c."""
+    i = tirx.Var("i", "int32")
+    j = tirx.Var("j", "int32")
+    analyzer = tvm.arith.Analyzer()
+    analyzer.bind(i, tvm.ir.Range.from_min_extent(0, 8))
+    analyzer.bind(j, tvm.ir.Range.from_min_extent(0, 8))
+    for simplify in (analyzer.simplify, analyzer.rewrite_simplify, analyzer.canonical_simplify):
+        assert simplify(i + 2147483000 > j - 2147483000).value == 1
+        assert simplify(i + 2147483000 == j - 2147483000).value == 0
+        assert simplify(j - 2147483000 < i + 2147483000).value == 1
+
+
 if __name__ == "__main__":
     tvm.testing.main()

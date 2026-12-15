@@ -30,6 +30,7 @@
 #include <tvm/tirx/op.h>
 
 #include <algorithm>
+#include <limits>
 #include <tuple>
 #include <utility>
 
@@ -37,6 +38,7 @@
 #include "conjunctive_normal_form.h"
 #include "const_fold.h"
 #include "constraint_extract.h"
+#include "int_operator.h"
 #include "pattern_match.h"
 #include "scalable_expression.h"
 
@@ -133,6 +135,10 @@ PrimExpr NormalizeBooleanOperators(PrimExpr expr) {
   }
 }
 
+static bool CanNegate(const IntImm& value) {
+  return !DifferenceConstantLeavesType(value.dtype(), 0, value->value);
+}
+
 std::tuple<PrimExpr, int64_t> ExtractConstantOffset(const PrimExpr& expr) {
   PVar<PrimExpr> x;
   PVar<IntImm> c1;
@@ -141,7 +147,7 @@ std::tuple<PrimExpr, int64_t> ExtractConstantOffset(const PrimExpr& expr) {
   // check for it.
   if ((x + c1).Match(expr)) {
     return {x.Eval(), c1.Eval()->value};
-  } else if ((x - c1).Match(expr)) {
+  } else if ((x - c1).Match(expr) && CanNegate(c1.Eval())) {
     return {x.Eval(), -c1.Eval()->value};
   } else if ((c1 - x).Match(expr)) {
     return {x.Eval(), c1.Eval()->value};
@@ -169,8 +175,57 @@ CompareResult RewriteSimplifier::Impl::TryCompare(const PrimExpr& x, const PrimE
   return output;
 }
 
+namespace {
+
+/*! \brief The constant term of `expr`: a literal's value, or the literal that a sum ends in. */
+int64_t ConstantTerm(const PrimExpr& expr) {
+  if (const auto* imm = expr.as<IntImmNode>()) {
+    return imm->value;
+  }
+  return std::get<1>(ExtractConstantOffset(expr));
+}
+
+}  // namespace
+
+bool DifferenceConstantLeavesType(DataType dtype, int64_t a, int64_t b) {
+  if (!dtype.is_int() || dtype.is_scalable_or_fixed_length_vector()) {
+    return false;
+  }
+  int64_t lowest = std::numeric_limits<int64_t>::lowest();
+  int64_t highest = std::numeric_limits<int64_t>::max();
+  if (dtype.bits() < 64) {
+    lowest = -(1LL << (dtype.bits() - 1));
+    highest = (1LL << (dtype.bits() - 1)) - 1;
+  }
+  return WillOverflow<SubNode>(a, b, lowest, highest);
+}
+
+bool DifferenceConstantLeavesType(const PrimExpr& x, const PrimExpr& y) {
+  return DifferenceConstantLeavesType(x.dtype(), ConstantTerm(x), ConstantTerm(y));
+}
+
 CompareResult RewriteSimplifier::Impl::TryCompareUsingConstIntBounds(const PrimExpr& x,
                                                                      const PrimExpr y) {
+  // A pair whose difference has no constant term in the type is compared by the bounds of its
+  // two sides.
+  if (DifferenceConstantLeavesType(x, y)) {
+    ConstIntBound xbound = analyzer_->const_int_bound(x);
+    ConstIntBound ybound = analyzer_->const_int_bound(y);
+    // The signed lower sentinel is -INT64_MAX. For an unknown int64
+    // the type minimum itself is still a valid, inclusive lower bound.
+    if (x.dtype().bits() > 64) return CompareResult::kUnknown;
+    auto lower = [](const ConstIntBound& bound) {
+      return bound->min_value == ConstIntBound::kNegInf ? INT64_MIN : bound->min_value;
+    };
+    int64_t xmin = lower(xbound), xmax = xbound->max_value;
+    int64_t ymin = lower(ybound), ymax = ybound->max_value;
+    if (xmin == ymax && xmax == ymin) return CompareResult::kEQ;
+    if (xmin > ymax) return CompareResult::kGT;
+    if (xmax < ymin) return CompareResult::kLT;
+    if (xmin == ymax) return CompareResult::kGE;
+    if (xmax == ymin) return CompareResult::kLE;
+    return CompareResult::kUnknown;
+  }
   return TryCompare(x - y, 0);
 }
 
@@ -574,7 +629,9 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const SubNode* op) {
     TVM_TRY_REWRITE(matches_one_of(x * y - x * z, y * x - x * z, x * y - z * x, y * x - z * x),
                     (y - z) * x);
 
-    // constant cancelation
+    // Neither combining offsets nor reassociating a subtraction may
+    // introduce a constant outside the index type.
+    if (DifferenceConstantLeavesType(op->a, op->b)) return ret;
     TVM_TRY_REWRITE((x + c1) - c2, x + (c1 - c2));
     TVM_TRY_REWRITE((c1 - x) - (c2 - y), (y - x) + (c1 - c2));
 
@@ -642,7 +699,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const SubNode* op) {
     // NOTE: the use of floormod(c2, c3) was intentional to simplify the const.
     TVM_TRY_REWRITE_IF(truncdiv(x + c1, c3) - truncdiv(x + c2, c3),
                        truncdiv(truncmod(x + floormod(c2, c3), c3) + (c1 - c2), c3),
-                       CanProveGreaterEqual(x.Eval(), -c2.Eval()->value) &&
+                       CanNegate(c2.Eval()) && CanProveGreaterEqual(x.Eval(), -c2.Eval()->value) &&
                            c1.Eval()->value >= c2.Eval()->value && c3.Eval()->value > 0);
     TVM_TRY_REWRITE_IF(
         truncdiv(x + c1, c3) - truncdiv(x, c3), truncdiv(truncmod(x, c3) + c1, c3),
@@ -695,13 +752,12 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const SubNode* op) {
     TVM_TRY_REWRITE_IF(floordiv(x + c1, c3) - floordiv(x, c3), floordiv(floormod(x, c3) + c1, c3),
                        c3.Eval()->value > 0);
 
-    // canonicalization rule
-    // will try rewrite again after canonicalization.
-    TVM_TRY_REWRITE(x - c1, x + (0 - c1));
+    // Negating the minimum is invalid even when the subtraction is defined.
+    TVM_TRY_REWRITE_IF(x - c1, x + (0 - c1), CanNegate(c1.Eval()));
     TVM_TRY_RECURSIVE_REWRITE((x + c1) - y, (x - y) + c1);
-    TVM_TRY_RECURSIVE_REWRITE(x - (y + c1), (x - y) + (0 - c1));
+    TVM_TRY_RECURSIVE_REWRITE_IF(x - (y + c1), (x - y) + (0 - c1), CanNegate(c1.Eval()));
     TVM_TRY_RECURSIVE_REWRITE(x - (y - z), (x + z) - y);
-    TVM_TRY_RECURSIVE_REWRITE(x - y * c1, x + y * (0 - c1));
+    TVM_TRY_RECURSIVE_REWRITE_IF(x - y * c1, x + y * (0 - c1), CanNegate(c1.Eval()));
   } else {
     // Cancellation rules.  Deliberately off of the integer path, to
     // avoid introducing checks on the side effects for the fast path.
@@ -760,7 +816,8 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const MulNode* op) {
     // canonicalization
     TVM_TRY_RECURSIVE_REWRITE(x * (c1 * y), (x * y) * c1);
     TVM_TRY_RECURSIVE_REWRITE(c1 * x, x * c1);
-    TVM_TRY_RECURSIVE_REWRITE_IF((x - y) * c1, (y - x) * (0 - c1), c1.Eval()->value < 0);
+    TVM_TRY_RECURSIVE_REWRITE_IF((x - y) * c1, (y - x) * (0 - c1),
+                                 c1.Eval()->value < 0 && CanNegate(c1.Eval()));
   }
   return ret;
 }
@@ -999,7 +1056,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const ModNode* op) {
     // NOTE: trunc div required
     TVM_TRY_RECURSIVE_REWRITE_IF(
         truncmod(x, c1), truncmod(x, PConst<PrimExpr>(make_const(op->dtype, -c1.Eval()->value))),
-        c1.Eval()->value < 0);
+        c1.Eval()->value < 0 && CanNegate(c1.Eval()));
 
     // try modular analysis
     if (truncmod(x, c1).Match(ret)) {
@@ -1916,7 +1973,8 @@ PrimExpr RewriteSimplifier::Impl::ApplyRewriteRules(LT ret) {
     TVM_TRY_REWRITE_IF(truncdiv(x + c2, c1) * c1 < x + y,
                        c2 < truncmod(x + c2, c1) + y, c1.Eval()->value > 0);
     TVM_TRY_REWRITE_IF(truncdiv(x + c2, c1) * c1 < x - y,
-                       y < truncmod(x + c2, c1) + (0 - c2), c1.Eval()->value > 0);
+                       y < truncmod(x + c2, c1) + (0 - c2),
+                       c1.Eval()->value > 0 && CanNegate(c2.Eval()));
 
     // floordiv
     TVM_TRY_REWRITE_IF(floordiv(x, c1) < c2, x < c1 * c2, c1.Eval()->value > 0);
@@ -1932,7 +1990,8 @@ PrimExpr RewriteSimplifier::Impl::ApplyRewriteRules(LT ret) {
     TVM_TRY_REWRITE_IF(floordiv(x + c2, c1) * c1 < x + y,
                        c2 < floormod(x + c2, c1) + y, c1.Eval()->value > 0);
     TVM_TRY_REWRITE_IF(floordiv(x + c2, c1) * c1 < x - y,
-                       y < floormod(x + c2, c1) + (0 - c2), c1.Eval()->value > 0);
+                       y < floormod(x + c2, c1) + (0 - c2),
+                       c1.Eval()->value > 0 && CanNegate(c2.Eval()));
 
     // canonicalization rule
     TVM_TRY_RECURSIVE_REWRITE(min(x, y) < z, x < z || y < z);
@@ -2063,6 +2122,10 @@ PrimExpr RewriteSimplifier::Impl::ApplyRewriteRules(LT ret) {
         return std::nullopt;
       }
 
+      if (DifferenceConstantLeavesType(lhs.dtype(), rhs_offset, lhs_offset) ||
+          DifferenceConstantLeavesType(lhs.dtype(), lhs_offset, rhs_offset)) {
+        return std::nullopt;
+      }
       int64_t diff = rhs_offset - lhs_offset;
       if (diff == 0) {
         return lhs < rhs;

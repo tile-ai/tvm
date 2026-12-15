@@ -733,9 +733,20 @@ PrimExpr CanonicalSimplifier::Impl::VisitExpr_(const SubNode* op) {
   // const folding
   if (auto const_res = TryConstFold<Sub>(a, b)) return const_res.value();
 
-  // canonical form simplification.
-  SumExpr ret = ToSumExpr(std::move(a));
+  // Subtraction is represented by adding the negated right-hand side.
+  // Keep a Sub if that negation or the combined offset has no literal.
+  auto offset = [](const PrimExpr& expr) -> int64_t {
+    if (const auto* imm = expr.as<IntImmNode>()) return imm->value;
+    if (const auto* sum = expr.as<SumExprNode>()) return sum->base;
+    return 0;
+  };
+  int64_t rhs = offset(b);
+  if (rhs != 0 && (DifferenceConstantLeavesType(op->dtype, 0, rhs) ||
+                   DifferenceConstantLeavesType(op->dtype, offset(a), rhs))) {
+    return Sub(Normalize(a), Normalize(b), op->span);
+  }
 
+  SumExpr ret = ToSumExpr(std::move(a));
   if (const auto* op = b.as<IntImmNode>()) {
     ret.CopyOnWrite()->AddToSelf(-op->value);
   } else if (auto op = b.as<SumExpr>()) {
@@ -762,6 +773,10 @@ PrimExpr CanonicalSimplifier::Impl::VisitExpr_(const MulNode* op) {
     std::swap(a, b);
   }
   if (const auto* bconst = b.as<IntImmNode>()) {
+    // Negative split scales are normalized by subtracting their magnitude.
+    if (DifferenceConstantLeavesType(op->dtype, 0, bconst->value)) {
+      return Mul(Normalize(a), b, op->span);
+    }
     if (a.as<SumExprNode>()) {
       SumExpr ret = Downcast<SumExpr>(std::move(a));
       ret.CopyOnWrite()->MulToSelf(bconst->value);
@@ -1354,6 +1369,10 @@ PrimExpr CanonicalSimplifier::Impl::VisitExpr_(const CastNode* op) {
 }
 
 PrimExpr CanonicalSimplifier::Impl::VisitExpr_(const LTNode* op) {
+  // Not through a difference whose constant term is outside the type.
+  if (DifferenceConstantLeavesType(op->a, op->b)) {
+    return Rewriter::VisitExpr_(op);
+  }
   // First convert a < b into a - b < 0
   PrimExpr expr = this->CanonicalMutate(op->a - op->b);
   // Case: x0 * s0 + x1 * s1 + ... + xn + c < 0, let d = gcd(s0, s1, ..., s{n-1}, c)
@@ -1370,7 +1389,7 @@ PrimExpr CanonicalSimplifier::Impl::VisitExpr_(const LTNode* op) {
     for (const SplitExpr& split_expr : lhs->args) {
       if (split_expr->scale > 1 || split_expr->scale < -1) {
         has_non_one_scale = true;
-        gcd = ZeroAwareGCD(gcd, std::abs(split_expr->scale));
+        gcd = ZeroAwareGCD(gcd, split_expr->scale);
       }
     }
     // Skip if gcd == 1 or all s_n are 1

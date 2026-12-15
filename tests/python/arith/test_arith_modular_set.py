@@ -43,6 +43,14 @@ def test_add_sub():
     assert m.base == 0
 
 
+def test_subtract_minimum_offset():
+    analyzer = tvm.arith.Analyzer()
+    x = tvm.tirx.Var("x", "int64")
+    analyzer.bind(x, tvm.ir.Range.from_min_extent(tvm.tirx.const(-4, "int64"), 4))
+    m = analyzer.modular_set(x * 3 - tvm.tirx.min_value("int64"))
+    assert (m.coeff, m.base) == (3, 2**63 % 3)
+
+
 def test_mul():
     analyzer = tvm.arith.Analyzer()
     x, y = tvm.tirx.Var("x", "int32"), tvm.tirx.Var("y", "int32")

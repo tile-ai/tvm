@@ -364,5 +364,13 @@ class TestModularSetBound(BaseCompare):
     )
 
 
+def test_const_bound_sub_int64_min():
+    x = tvm.tirx.Var("x", "int64")
+    analyzer = tvm.arith.Analyzer()
+    analyzer.update(x, ConstIntBound(-4, -1))
+    bound = analyzer.const_int_bound(x - tvm.tirx.min_value("int64"))
+    assert (bound.min_value, bound.max_value) == (2**63 - 4, POS_INF)
+
+
 if __name__ == "__main__":
     tvm.testing.main()

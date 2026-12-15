@@ -33,6 +33,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "int_operator.h"
 #include "pattern_match.h"
 
 namespace tvm {
@@ -164,6 +165,12 @@ class ModularSetAnalyzer::Impl : public ExprFunctor<ModularSetAnalyzer::Entry(co
     Entry a = VisitExpr(op->a);
     Entry b = VisitExpr(op->b);
     int64_t coeff = ZeroAwareGCD(a.coeff, b.coeff);
+    // The difference of two offsets may not fit even when the expression
+    // does, e.g. 3*x - INT64_MIN with x negative. Reduce before subtracting.
+    if (WillOverflow<SubNode>(a.base, b.base, INT64_MIN, INT64_MAX)) {
+      if (coeff == 0) return Everything();
+      return Entry(coeff, floormod(a.base, coeff) - floormod(b.base, coeff));
+    }
     return Entry(coeff, a.base - b.base);
   }
 
