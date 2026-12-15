@@ -36,6 +36,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "cast_bounds.h"
 #include "constraint_extract.h"
 #include "int_operator.h"
 #include "interval_set.h"
@@ -556,15 +557,28 @@ class IntervalSetEvaluator : public ExprFunctor<IntervalSet(const PrimExpr&)> {
 
   IntervalSet VisitExpr_(const CastNode* op) final {
     IntervalSet value_set = this->Eval(op->value);
-    // short cut for the int set.
-    if (value_set->min_value.same_as(value_set->max_value)) {
-      if (value_set->IsEmpty()) return value_set;
-      return IntervalSet::SinglePoint(cast(op->dtype, value_set->min_value));
+    if (value_set->IsEmpty()) return value_set;
+    // Vector evaluation describes the set of scalar lane values.
+    DataType to = op->dtype.element_of();
+    const PrimExpr& lo = value_set->min_value;
+    const PrimExpr& hi = value_set->max_value;
+    bool point = lo.same_as(hi);
+    // A symbolic singleton can be cast directly. For a range, casting
+    // endpoints is valid only if the conversion preserves their order.
+    if (IntegerCastCanWrap(op->value.dtype(), to) && (!point || lo.as<IntImmNode>())) {
+      if (!value_set->HasLowerBound() || !value_set->HasUpperBound() ||
+          !FitsCastRange(to, analyzer_->const_int_bound(lo)->min_value,
+                         analyzer_->const_int_bound(hi)->max_value)) {
+        if (to.is_bool()) return IntervalSet(IntImm(to, 0), IntImm(to, 1));
+        if (to.bits() > 64) return IntervalSet::Everything();
+        if (to.is_uint() && to.bits() == 64) return IntervalSet(tvm::min_value(to), pos_inf());
+        return IntervalSet(tvm::min_value(to), tvm::max_value(to));
+      }
     }
-    PrimExpr min_value =
-        value_set->HasLowerBound() ? cast(op->dtype, value_set->min_value) : neg_inf();
-    PrimExpr max_value =
-        value_set->HasUpperBound() ? cast(op->dtype, value_set->max_value) : pos_inf();
+    if (!eval_vec_) to = op->dtype;
+    if (point) return IntervalSet::SinglePoint(cast(to, lo));
+    PrimExpr min_value = value_set->HasLowerBound() ? cast(to, lo) : neg_inf();
+    PrimExpr max_value = value_set->HasUpperBound() ? cast(to, hi) : pos_inf();
     return IntervalSet(min_value, max_value);
   }
 

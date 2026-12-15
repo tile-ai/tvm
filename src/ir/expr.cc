@@ -60,7 +60,8 @@ IntImm::IntImm(DataType dtype, int64_t value, Span span) {
   if (dtype.is_uint()) {
     TVM_FFI_CHECK_GE(value, 0U, ValueError)
         << "Literal value " << value << " is negative for unsigned integer type " << dtype;
-    if (dtype.bits() < 64) {
+    // Every non-negative int64_t fits in an unsigned type with at least 63 bits.
+    if (dtype.bits() < 63) {
       TVM_FFI_CHECK_LT(value, 1LL << dtype.bits(), ValueError)
           << "Literal value " << value << " exceeds maximum of " << dtype;
     }

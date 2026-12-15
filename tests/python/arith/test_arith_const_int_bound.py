@@ -77,11 +77,29 @@ class TestDataType(BaseCompare):
 
 class TestCastBound(BaseCompare):
     x = tvm.tirx.Var("x", "int8")
+    i = tvm.tirx.Var("i", "int32")
+    v = tvm.tirx.Var("v", "uint64")
+    n = tvm.tirx.Var("n", "int64")
     tmod = tvm.tirx.truncmod
 
     test_case = tvm.testing.parameter(
-        TestCase(tmod(x, 3).astype("uint32"), (0, 2)),
+        # truncmod(-1, 3) is -1, which wraps to 2**32 - 1 in uint32.
+        TestCase(tmod(x, 3).astype("uint32"), (0, 2**32 - 1)),
         TestCase(tmod(x, 3).astype("float32").astype("int32"), (-2, 2)),
+        TestCase(i.astype("int8"), (-128, 127), known_bounds={i: (0, 255)}),
+        TestCase(i.astype("int8"), (0, 127), known_bounds={i: (0, 127)}),
+        TestCase(i.astype("uint8"), (0, 200), known_bounds={i: (0, 200)}),
+        TestCase(i.astype("uint8"), (0, 255), known_bounds={i: (-1, 5)}),
+        TestCase(i.astype("uint64"), (0, POS_INF), known_bounds={i: (-1, 5)}),
+        TestCase(i.astype("uint64"), (0, 5), known_bounds={i: (0, 5)}),
+        TestCase(i.astype("bool"), (0, 1), known_bounds={i: (2, 5)}),
+        TestCase(i.astype("bool"), (0, 1), known_bounds={i: (-1, 1)}),
+        TestCase(i.astype("uint63"), (0, POS_INF), known_bounds={i: (-1, 1)}),
+        TestCase(i.astype("uint63"), (0, 9), known_bounds={i: (0, 9)}),
+        TestCase(v.astype("int64"), (NEG_INF, POS_INF)),
+        TestCase(v.astype("int64"), (0, 5), known_bounds={v: (0, 5)}),
+        TestCase(n.astype("uint8"), (0, 255), known_bounds={n: (NEG_INF, 5)}),
+        TestCase(n.astype("uint64"), (0, POS_INF), known_bounds={n: (NEG_INF, 5)}),
     )
 
 
