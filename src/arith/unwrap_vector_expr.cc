@@ -47,6 +47,17 @@ class Scalarizer : public ExprMutator {
 
   PrimExpr VisitExpr_(const BroadcastNode* op) final { return op->value; }
 
+  PrimExpr VisitExpr_(const CastNode* op) final {
+    PrimExpr value = this->VisitExpr(op->value);
+    DataType dtype = value.dtype().is_scalable_vector()
+                         ? op->dtype.with_scalable_vscale_factor(value.dtype().vscale_factor())
+                         : op->dtype.with_lanes(value.dtype().lanes());
+    if (value.same_as(op->value) && dtype == op->dtype) {
+      return ffi::GetRef<PrimExpr>(op);
+    }
+    return Cast(dtype, value, op->annotations, op->span);
+  }
+
   PrimExpr VisitExpr_(const VarNode* op) final {
     Var var = ffi::GetRef<Var>(op);
 
