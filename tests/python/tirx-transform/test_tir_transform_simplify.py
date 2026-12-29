@@ -744,12 +744,12 @@ def test_rewrite_as_and_of_ors():
     """If enabled, rewrite boolean expressions into AND of OR"""
 
     @T.prim_func(private=True)
-    def before(A: T.Buffer(3, "bool")):
-        T.evaluate(A[0] or (A[1] and A[2]))
+    def before(A: T.Buffer(3, "bool"), B: T.Buffer(3, "bool")):
+        T.evaluate(A[0] or (A[1] and A[2] and B[1]))
 
     @T.prim_func(private=True)
-    def expected(A: T.Buffer(3, "bool")):
-        T.evaluate((A[0] or A[1]) and (A[0] or A[2]))
+    def expected(A: T.Buffer(3, "bool"), B: T.Buffer(3, "bool")):
+        T.evaluate((A[0] or A[1]) and (A[0] or A[2]) and (A[0] or B[1]))
 
     after = _apply_simplify(before, convert_boolean_to_and_of_ors=True)
     tvm.ir.assert_structural_equal(after, expected)
