@@ -1978,5 +1978,185 @@ def test_nested_if_elimination():
     tvm.ir.assert_structural_equal(after, expected)
 
 
+
+def test_simplify_propagate_knowns_call_extern_access_ptr_rw():
+    """Opaque call_extern with rw tvm_access_ptr invalidates known values without killing init."""
+
+    @T.prim_func(private=True)
+    def before(
+        As: T.Buffer((32,), "float16"),
+        Bs: T.Buffer((32,), "float16"),
+        O: T.Buffer((32,), "float32"),
+    ):
+        acc = T.alloc_buffer((32,), "float32", scope="local")
+        for i in range(32):
+            As[i] = T.float16(1.0)
+        for i in range(32):
+            acc[i] = T.float32(0.0)
+        T.call_extern(
+            "int32",
+            "tl::mma_sync",
+            T.tvm_access_ptr(T.type_annotation("float16"), As.data, 0, 32, 1),
+            T.tvm_access_ptr(T.type_annotation("float16"), Bs.data, 0, 32, 1),
+            T.tvm_access_ptr(T.type_annotation("float32"), acc.data, 0, 32, 3),
+        )
+        for i in range(32):
+            O[i] = acc[i] + T.Cast("float32", As[i])
+
+    @T.prim_func(private=True)
+    def expected(
+        As: T.Buffer((32,), "float16"),
+        Bs: T.Buffer((32,), "float16"),
+        O: T.Buffer((32,), "float32"),
+    ):
+        acc = T.alloc_buffer((32,), "float32", scope="local")
+        for i in range(32):
+            As[i] = T.float16(1.0)
+        for i in range(32):
+            acc[i] = T.float32(0.0)
+        T.call_extern(
+            "int32",
+            "tl::mma_sync",
+            T.tvm_access_ptr(T.type_annotation("float16"), As.data, 0, 32, 1),
+            T.tvm_access_ptr(T.type_annotation("float16"), Bs.data, 0, 32, 1),
+            T.tvm_access_ptr(T.type_annotation("float32"), acc.data, 0, 32, 3),
+        )
+        for i in range(32):
+            O[i] = acc[i] + T.float32(1.0)
+
+    after = _apply_simplify(before, propagate_knowns_to_simplify_expressions=True)
+    tvm.ir.assert_structural_equal(after, expected)
+
+
+def test_simplify_propagate_knowns_call_extern_access_ptr_write_only():
+    """Opaque call_extern with write-only tvm_access_ptr (rw_mask=2) invalidates known values."""
+
+    @T.prim_func(private=True)
+    def before(O: T.Buffer((16,), "float32")):
+        acc = T.alloc_buffer((16,), "float32", scope="local")
+        for i in range(16):
+            acc[i] = T.float32(5.0)
+        T.call_extern(
+            "int32",
+            "ext_fill",
+            T.tvm_access_ptr(T.type_annotation("float32"), acc.data, 0, 16, 2),
+        )
+        for i in range(16):
+            O[i] = acc[i]
+
+    expected = before
+    after = _apply_simplify(before, propagate_knowns_to_simplify_expressions=True)
+    tvm.ir.assert_structural_equal(after, expected)
+
+
+def test_simplify_propagate_knowns_call_extern_in_loop():
+    """Opaque call_extern inside a loop invalidates accumulator across and after the loop."""
+
+    @T.prim_func(private=True)
+    def before(
+        As: T.Buffer((16,), "float16"),
+        O: T.Buffer((16,), "float32"),
+    ):
+        acc = T.alloc_buffer((16,), "float32", scope="local")
+        for i in range(16):
+            acc[i] = T.float32(0.0)
+        for k in range(4):
+            T.call_extern(
+                "int32",
+                "tl::mma_sync",
+                T.tvm_access_ptr(T.type_annotation("float16"), As.data, 0, 16, 1),
+                T.tvm_access_ptr(T.type_annotation("float32"), acc.data, 0, 16, 3),
+            )
+        for i in range(16):
+            O[i] = acc[i]
+
+    expected = before
+    after = _apply_simplify(before, propagate_knowns_to_simplify_expressions=True)
+    tvm.ir.assert_structural_equal(after, expected)
+
+
+def test_simplify_propagate_knowns_call_extern_address_of_and_raw_data():
+    """Opaque call_extern receiving T.address_of or raw buffer.data invalidates known values."""
+
+    @T.prim_func(private=True)
+    def addr_before(O: T.Buffer((16,), "float32")):
+        acc = T.alloc_buffer((16,), "float32", scope="local")
+        for i in range(16):
+            acc[i] = T.float32(0.0)
+        T.call_extern("int32", "ext_update", T.address_of(acc[0]))
+        for i in range(16):
+            O[i] = acc[i]
+
+    @T.prim_func(private=True)
+    def raw_before(O: T.Buffer((16,), "float32")):
+        acc = T.alloc_buffer((16,), "float32", scope="local")
+        for i in range(16):
+            acc[i] = T.float32(0.0)
+        T.call_extern("int32", "ext_update", acc.data)
+        for i in range(16):
+            O[i] = acc[i]
+
+    for fn in (addr_before, raw_before):
+        after = _apply_simplify(fn, propagate_knowns_to_simplify_expressions=True)
+        tvm.ir.assert_structural_equal(after, fn)
+
+
+def test_simplify_propagate_knowns_call_extern_conditional_branch():
+    """Opaque call_extern in one branch invalidates after the merge but not in the sibling branch."""
+
+    @T.prim_func(private=True)
+    def before(cond: T.int32, O: T.Buffer((16,), "float32")):
+        acc = T.alloc_buffer((16,), "float32", scope="local")
+        for i in range(16):
+            acc[i] = T.float32(2.0)
+        if cond == 1:
+            T.call_extern(
+                "int32",
+                "ext_update",
+                T.tvm_access_ptr(T.type_annotation("float32"), acc.data, 0, 16, 3),
+            )
+        else:
+            O[0] = acc[0] + T.float32(1.0)
+        for i in range(16):
+            O[i] = acc[i]
+
+    @T.prim_func(private=True)
+    def expected(cond: T.int32, O: T.Buffer((16,), "float32")):
+        acc = T.alloc_buffer((16,), "float32", scope="local")
+        for i in range(16):
+            acc[i] = T.float32(2.0)
+        if cond == 1:
+            T.call_extern(
+                "int32",
+                "ext_update",
+                T.tvm_access_ptr(T.type_annotation("float32"), acc.data, 0, 16, 3),
+            )
+        else:
+            O[0] = T.float32(3.0)
+        for i in range(16):
+            O[i] = acc[i]
+
+    after = _apply_simplify(before, propagate_knowns_to_simplify_expressions=True)
+    tvm.ir.assert_structural_equal(after, expected)
+
+
+def test_simplify_propagate_knowns_call_pure_extern_preserves_knowns():
+    """Pure external calls taking a buffer value do not invalidate known buffer values."""
+
+    @T.prim_func(private=True)
+    def before(O: T.Buffer((1,), "float32")):
+        A = T.alloc_buffer((1,), "float32", scope="local")
+        A[0] = T.float32(3.0)
+        O[0] = T.call_pure_extern("float32", "pure_fn", A[0]) + A[0]
+
+    @T.prim_func(private=True)
+    def expected(O: T.Buffer((1,), "float32")):
+        A = T.alloc_buffer((1,), "float32", scope="local")
+        A[0] = T.float32(3.0)
+        O[0] = T.call_pure_extern("float32", "pure_fn", T.float32(3.0)) + T.float32(3.0)
+
+    after = _apply_simplify(before, propagate_knowns_to_simplify_expressions=True)
+    tvm.ir.assert_structural_equal(after, expected)
+
 if __name__ == "__main__":
     tvm.testing.main()

@@ -51,6 +51,9 @@ struct BufferTouch {
 
     /*! \brief Buffer access occurs in tirx::builtin::assume() */
     Assume,
+
+    /*! \brief Buffer may be mutated by an opaque or external call */
+    OpaqueWrite,
   };
 
   BufferTouch(Buffer buffer, PrimExpr predicate, PrimExpr value)
