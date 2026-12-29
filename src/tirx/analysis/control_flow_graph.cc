@@ -226,10 +226,18 @@ class ControlFlowGraphBuilder final : public IRVisitorWithAnalyzer {
     // later to determine which set of known values should be used to
     // simplify a statement.
     out_->control_flow_lookup_[stmt.get()] = CurrentControlBlock();
-    Stmt prev_stmt = current_stmt_;
-    current_stmt_ = stmt;
+    // Sequences share their enclosing scope. Only scalar bindings in the
+    // outermost sequence remain available throughout the rest of the function.
+    bool was_nested = nested_scope_;
+    if (const auto* bind = stmt.as<BindNode>()) {
+      if (nested_scope_ || !bind->var.dtype().is_scalar()) {
+        local_bindings_.insert(bind->var.get());
+      }
+    } else if (!stmt.as<SeqStmtNode>()) {
+      nested_scope_ = true;
+    }
     Parent::VisitStmt(stmt);
-    current_stmt_ = prev_stmt;
+    nested_scope_ = was_nested;
   }
 
   void VisitStmt_(const EvaluateNode* op) override {
@@ -476,6 +484,11 @@ class ControlFlowGraphBuilder final : public IRVisitorWithAnalyzer {
   template <typename BufferAccess>
   void VisitAccess(const BufferAccess& node, BufferTouch::AccessType touch_type,
                    PrimExpr known_value_expr) {
+    if (touch_type != BufferTouch::AccessType::Read && !local_bindings_.empty() &&
+        UsesVar(known_value_expr, [&](const VarNode* var) { return local_bindings_.count(var); })) {
+      // Keep the touch in the graph without exporting a local value.
+      known_value_expr = PrimExpr();
+    }
     auto& current_block = out_->control_flow_.back();
     BufferTouch buffer_touch = current_block.MakeBufferTouch(out_, node->buffer, node->indices,
                                                              touch_type, known_value_expr);
@@ -621,6 +634,7 @@ class ControlFlowGraphBuilder final : public IRVisitorWithAnalyzer {
 
   // Track all loop iterators, along with values derived from loop iterators.
   std::unordered_set<const VarNode*> loop_dependent_vars_;
+  std::unordered_set<const VarNode*> local_bindings_;
 
   // Any let binding that depends, directly or indirectly, on a loop
   // binding.  When making a predicate in terms of the buffer indices,
@@ -631,8 +645,7 @@ class ControlFlowGraphBuilder final : public IRVisitorWithAnalyzer {
   // Track in order to know what conditions limit the buffer access
   std::vector<PrimExpr> conditions_;
 
-  // Track in order to know what statement initiated the buffer access
-  Stmt current_stmt_;
+  bool nested_scope_{false};
 
   // Output data structure
   ControlFlowGraph* out_;
@@ -797,7 +810,9 @@ std::pair<BufferTouch, ffi::Map<Var, Range>> ControlFlowGraph::ControlFlowBlock:
   PrimExpr scope_predicate = normalize_expr(current_block.scope_predicate);
   transform_predicate = normalize_expr(transform_predicate);
 
-  known_value_expr = local_analyzer.Simplify(normalize_expr(known_value_expr));
+  if (known_value_expr.defined()) {
+    known_value_expr = local_analyzer.Simplify(normalize_expr(known_value_expr));
+  }
 
   // Deliberately use an analyzer without scope-based information,
   // to avoid simplifying `scope_predicate` to True.
@@ -1161,7 +1176,8 @@ void BufferState::ApplyTouches(const ffi::Map<Buffer, ffi::Array<Var>>& axis_var
   ffi::Map<Buffer, PrimExpr> keep_prior_known_at;
 
   for (auto& touch : touch_points) {
-    if (touch.touch_type == BufferTouch::AccessType::Read) {
+    if (touch.touch_type == BufferTouch::AccessType::Read ||
+        (touch.touch_type == BufferTouch::AccessType::Assume && !touch.value.defined())) {
       continue;
     }
 
@@ -1176,8 +1192,6 @@ void BufferState::ApplyTouches(const ffi::Map<Buffer, ffi::Array<Var>>& axis_var
           region.known_values, region.region_predicate && predicate, analyzer);
 
       updated_predicate = SimplifyAsAndOfOrs(updated_predicate, analyzer);
-      PrimExpr updated_value =
-          BufferRegionValueReplacer::Apply(region.known_values, known_value, analyzer);
 
       if (!is_zero(updated_predicate)) {
         if (auto it = keep_prior_known_at.find(touch.buffer); it != keep_prior_known_at.end()) {
@@ -1186,6 +1200,9 @@ void BufferState::ApplyTouches(const ffi::Map<Buffer, ffi::Array<Var>>& axis_var
           keep_prior_known_at.Set(touch.buffer, !updated_predicate);
         }
 
+        if (!known_value.defined()) continue;
+        PrimExpr updated_value =
+            BufferRegionValueReplacer::Apply(region.known_values, known_value, analyzer);
         if (!HasBufferLoad(updated_value)) {
           BufferTouch new_constraint{touch.buffer, updated_predicate, updated_value};
           new_knowns.push_back(new_constraint);
@@ -1361,19 +1378,14 @@ void ControlFlowGraph::ForwardPropagateKnownValues(std::optional<size_t> flow_fr
   if (flow_from.has_value()) {
     to_visit.insert(flow_from.value());
   } else {
-    // Initiatize the locations to search from, propagating values
-    // forward from all locations that have a known value.
+    // Start from known values and touches that depend on local bindings.
+    // Both paths must reach a join before it can discard conflicting facts.
     for (size_t i = 0; i < control_flow_.size(); i++) {
-      bool has_known_value = false;
       for (const auto& touch : control_flow_[i].touch_points) {
-        if (!HasBufferLoad(touch.value)) {
-          has_known_value = true;
+        if (!touch.value.defined() || !HasBufferLoad(touch.value)) {
+          to_visit.insert(i);
           break;
         }
-      }
-
-      if (has_known_value) {
-        to_visit.insert(i);
       }
     }
   }

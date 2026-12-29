@@ -82,7 +82,8 @@ struct BufferTouch {
    *
    * May be in terms of axis variables to indicate a known
    * non-constant value.  May be in terms of a BufferLoad to indicate
-   * an unknown value.
+   * an unknown value.  Undefined for stores and assumptions that depend
+   * on nested or vector-valued bindings.
    */
   PrimExpr value;
 

@@ -1660,7 +1660,7 @@ def test_simplify_ramp_index_broadcast_value():
     """Simplifications involving buffer loads with ramp indices"""
 
     @T.prim_func(private=True)
-    def before(A: T.Buffer(4, "int32")):
+    def before(A: T.Buffer(4, "int32"), B: T.Buffer(4, "int32")):
         A[T.ramp(0, 1, 4)] = T.broadcast(0, 4)
 
         if A[0] == 0:
@@ -1669,12 +1669,20 @@ def test_simplify_ramp_index_broadcast_value():
         if A[1] == 0:
             A[1] = 60
 
+        lanes = B[T.ramp(0, 1, 4)]
+        A[T.ramp(0, 1, 4)] = lanes
+        A[2] = A[2] * B[2]
+
     @T.prim_func(private=True)
-    def expected(A: T.Buffer(4, "int32")):
+    def expected(A: T.Buffer(4, "int32"), B: T.Buffer(4, "int32")):
         A[T.ramp(0, 1, 4)] = T.broadcast(0, 4)
 
         A[0] = 42
         A[1] = 60
+
+        lanes = B[T.ramp(0, 1, 4)]
+        A[T.ramp(0, 1, 4)] = lanes
+        A[2] = A[2] * B[2]
 
     after = _apply_simplify(before, propagate_knowns_to_prove_conditional=True)
     tvm.ir.assert_structural_equal(after, expected)
@@ -1813,14 +1821,42 @@ def test_simplify_buffer_store():
     """Simplification using prior known"""
 
     @T.prim_func(private=True)
-    def before(A: T.Buffer(1, "int32")):
+    def before(A: T.Buffer(4, "int32"), B: T.Buffer(4, "int32")):
+        if 0 < B[2]:
+            x = B[0]
+            A[1] = x + 4
+        else:
+            A[1] = 7
+        B[1] = A[1]
+
         A[0] = 5
         A[0] = A[0] + 7
 
+        for i in T.serial(4):
+            a = A[i]
+            b = B[i]
+            A[i] = a + b
+        for j in T.serial(4):
+            A[j] = A[j] * B[j]
+
     @T.prim_func(private=True)
-    def expected(A: T.Buffer(1, "int32")):
+    def expected(A: T.Buffer(4, "int32"), B: T.Buffer(4, "int32")):
+        if 0 < B[2]:
+            x = B[0]
+            A[1] = x + 4
+        else:
+            A[1] = 7
+        B[1] = A[1]
+
         A[0] = 5
         A[0] = 12
+
+        for i in T.serial(4):
+            a = A[i]
+            b = B[i]
+            A[i] = a + b
+        for j in T.serial(4):
+            A[j] = A[j] * B[j]
 
     after = _apply_simplify(before, propagate_knowns_to_simplify_expressions=True)
     tvm.ir.assert_structural_equal(after, expected)
