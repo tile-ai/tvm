@@ -30,6 +30,7 @@
 #include <tvm/tirx/builtin.h>
 #include <tvm/tirx/expr.h>
 #include <tvm/tirx/op.h>
+#include <tvm/tirx/op_attr_types.h>
 #include <tvm/tirx/stmt_functor.h>
 
 #include <algorithm>
@@ -138,6 +139,8 @@ std::ostream& operator<<(std::ostream& os, const BufferTouch& tp) {
       return "write";
     } else if (tp.touch_type == BufferTouch::AccessType::Assume) {
       return "assume";
+    } else if (tp.touch_type == BufferTouch::AccessType::OpaqueWrite) {
+      return "opaque_write";
     } else {
       return "???";
     }
@@ -157,6 +160,22 @@ class BufferConstraintApply : public IRMutatorWithAnalyzer {
       : Parent(analyzer), axis_var_lookup_(axis_var_lookup), knowns_(knowns) {}
 
   using Parent::VisitExpr_;
+
+  PrimExpr VisitExpr_(const CallNode* op) override {
+    if (op->op.same_as(builtin::address_of()) && op->args.size() >= 1) {
+      if (const auto* load = op->args[0].as<BufferLoadNode>()) {
+        // Keep the lvalue BufferLoad intact inside address_of; only simplify indices.
+        ffi::Array<PrimExpr> new_indices =
+            load->indices.Map([this](const PrimExpr& index) { return this->VisitExpr(index); });
+        if (new_indices.same_as(load->indices)) {
+          return ffi::GetRef<PrimExpr>(op);
+        }
+        BufferLoad new_load(load->buffer, new_indices, load->predicate, load->span);
+        return Call(op->dtype, op->op, {new_load}, op->span);
+      }
+    }
+    return Parent::VisitExpr_(op);
+  }
 
   PrimExpr VisitExpr_(const BufferLoadNode* op) override {
     for (const auto& known : knowns_) {
@@ -205,10 +224,212 @@ class BufferConstraintApply : public IRMutatorWithAnalyzer {
  *
  * Walk through a statement, populating the control-flow graph.
  */
+class BufferDataVarCollector final : public StmtExprVisitor {
+ public:
+  static std::unordered_map<const VarNode*, std::vector<Buffer>> Collect(const Stmt& stmt) {
+    BufferDataVarCollector collector;
+    collector(stmt);
+    return std::move(collector.data_var_to_buffers_);
+  }
+
+ private:
+  void RecordBuffer(const Buffer& buf) {
+    if (!buf.defined() || !buf->data.defined()) {
+      return;
+    }
+    auto& buffers = data_var_to_buffers_[buf->data.get()];
+    for (const auto& existing : buffers) {
+      if (existing.same_as(buf)) {
+        return;
+      }
+    }
+    buffers.push_back(buf);
+  }
+
+  void RecordHandleAlias(const Var& var, const PrimExpr& value) {
+    if (!var.defined() || !var.dtype().is_handle()) {
+      return;
+    }
+    std::vector<Buffer> aliased;
+    auto add_buffer = [&](const Buffer& buf) {
+      for (const auto& existing : aliased) {
+        if (existing.same_as(buf)) {
+          return;
+        }
+      }
+      aliased.push_back(buf);
+    };
+    PostOrderVisit(value, [&](const ffi::ObjectRef& node) {
+      if (const auto* v = node.as<VarNode>()) {
+        auto it = data_var_to_buffers_.find(v);
+        if (it != data_var_to_buffers_.end()) {
+          for (const auto& buf : it->second) {
+            add_buffer(buf);
+          }
+        }
+      } else if (const auto* load = node.as<BufferLoadNode>()) {
+        add_buffer(load->buffer);
+      }
+    });
+    if (!aliased.empty()) {
+      auto& dest = data_var_to_buffers_[var.get()];
+      for (const auto& buf : aliased) {
+        bool exists = false;
+        for (const auto& existing : dest) {
+          if (existing.same_as(buf)) {
+            exists = true;
+            break;
+          }
+        }
+        if (!exists) {
+          dest.push_back(buf);
+        }
+      }
+    }
+  }
+
+  void VisitStmt_(const DeclBufferNode* op) override {
+    RecordBuffer(op->buffer);
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const SBlockNode* op) override {
+    for (const auto& buf : op->alloc_buffers) {
+      RecordBuffer(buf);
+    }
+    for (const auto& match : op->match_buffers) {
+      RecordBuffer(match->buffer);
+      RecordBuffer(match->source->buffer);
+    }
+    for (const auto& region : op->reads) {
+      RecordBuffer(region->buffer);
+    }
+    for (const auto& region : op->writes) {
+      RecordBuffer(region->buffer);
+    }
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void VisitExpr_(const BufferLoadNode* op) override {
+    RecordBuffer(op->buffer);
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  void VisitStmt_(const BufferStoreNode* op) override {
+    RecordBuffer(op->buffer);
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const BindNode* op) override {
+    StmtExprVisitor::VisitStmt_(op);
+    RecordHandleAlias(op->var, op->value);
+  }
+
+  void VisitExpr_(const LetNode* op) override {
+    this->VisitExpr(op->value);
+    RecordHandleAlias(op->var, op->value);
+    this->VisitExpr(op->body);
+  }
+
+  std::unordered_map<const VarNode*, std::vector<Buffer>> data_var_to_buffers_;
+};
+
+struct OpaqueCallAccess {
+  Buffer buffer;
+  bool may_read{false};
+  bool may_write{false};
+};
+
+class CallBufferAccessCollector final : public ExprVisitor {
+ public:
+  static std::vector<OpaqueCallAccess> Collect(
+      const CallNode* call,
+      const std::unordered_map<const VarNode*, std::vector<Buffer>>& data_var_to_buffers) {
+    CallBufferAccessCollector collector(data_var_to_buffers);
+    for (const auto& arg : call->args) {
+      collector(arg);
+    }
+    return std::move(collector.accesses_);
+  }
+
+ private:
+  explicit CallBufferAccessCollector(
+      const std::unordered_map<const VarNode*, std::vector<Buffer>>& data_var_to_buffers)
+      : data_var_to_buffers_(data_var_to_buffers) {}
+
+  void MarkAccess(const Buffer& buf, bool may_read, bool may_write) {
+    if (!buf.defined() || (!may_read && !may_write)) {
+      return;
+    }
+    for (auto& entry : accesses_) {
+      if (entry.buffer.same_as(buf)) {
+        entry.may_read = entry.may_read || may_read;
+        entry.may_write = entry.may_write || may_write;
+        return;
+      }
+    }
+    accesses_.push_back({buf, may_read, may_write});
+  }
+
+  void MarkDataVar(const VarNode* var, bool may_read, bool may_write) {
+    auto it = data_var_to_buffers_.find(var);
+    if (it != data_var_to_buffers_.end()) {
+      for (const auto& buf : it->second) {
+        MarkAccess(buf, may_read, may_write);
+      }
+    }
+  }
+
+  void VisitExpr_(const CallNode* op) override {
+    if (op->op.same_as(builtin::tvm_access_ptr()) && op->args.size() >= 5) {
+      bool may_read = true;
+      bool may_write = true;
+      if (const auto* mask = op->args[4].as<IntImmNode>()) {
+        may_read = (mask->value & 1) != 0;
+        may_write = (mask->value & 2) != 0;
+      }
+      if (const auto* data_var = op->args[1].as<VarNode>()) {
+        MarkDataVar(data_var, may_read, may_write);
+      } else {
+        this->VisitExpr(op->args[1]);
+      }
+      this->VisitExpr(op->args[2]);
+      this->VisitExpr(op->args[3]);
+      return;
+    }
+    if (op->op.same_as(builtin::address_of()) && op->args.size() >= 1) {
+      if (const auto* load = op->args[0].as<BufferLoadNode>()) {
+        MarkAccess(load->buffer, true, true);
+        if (load->buffer->data.defined()) {
+          MarkDataVar(load->buffer->data.get(), true, true);
+        }
+        for (const auto& index : load->indices) {
+          this->VisitExpr(index);
+        }
+        return;
+      }
+    }
+    ExprVisitor::VisitExpr_(op);
+  }
+
+  void VisitExpr_(const BufferLoadNode* op) override {
+    // Value-only buffer read argument; do not mark the buffer as written.
+    for (const auto& index : op->indices) {
+      this->VisitExpr(index);
+    }
+  }
+
+  void VisitExpr_(const VarNode* op) override { MarkDataVar(op, true, true); }
+
+  const std::unordered_map<const VarNode*, std::vector<Buffer>>& data_var_to_buffers_;
+  std::vector<OpaqueCallAccess> accesses_;
+};
+
 class ControlFlowGraphBuilder final : public IRVisitorWithAnalyzer {
  public:
   static void Build(ControlFlowGraph* out, const Stmt& stmt) {
     ControlFlowGraphBuilder extractor(out);
+    extractor.data_var_to_buffers_ = BufferDataVarCollector::Collect(stmt);
     extractor.AppendControlBlock();
     extractor(stmt);
   }
@@ -240,7 +461,14 @@ class ControlFlowGraphBuilder final : public IRVisitorWithAnalyzer {
       }
     }
 
+    block_has_opaque_write_ = false;
     Parent::VisitStmt_(op);
+    if (block_has_opaque_write_) {
+      block_has_opaque_write_ = false;
+      auto prev_block = CurrentControlBlock();
+      auto new_block = AppendControlBlock();
+      MarkControlFlow(prev_block, new_block);
+    }
   }
 
   void Assume(PrimExpr assumption, bool from_assume_statement) {
@@ -338,7 +566,51 @@ class ControlFlowGraphBuilder final : public IRVisitorWithAnalyzer {
     if (UsesLoopVar(op->value)) {
       binding.emplace(this, op->var, op->value);
     }
+    block_has_opaque_write_ = false;
     Parent::VisitStmt_(op);
+    if (block_has_opaque_write_) {
+      block_has_opaque_write_ = false;
+      auto prev_block = CurrentControlBlock();
+      auto new_block = AppendControlBlock();
+      MarkControlFlow(prev_block, new_block);
+    }
+  }
+
+  void VisitExpr_(const CallNode* op) override {
+    if (op->op.same_as(builtin::assume())) {
+      Parent::VisitExpr_(op);
+      return;
+    }
+
+    static auto op_call_effect = Op::GetAttrMap<TCallEffectKind>("TCallEffectKind");
+    CallEffectKind effect = CallEffectKind::kOpaque;
+    if (auto opt = op->op.as<Op>()) {
+      if (op_call_effect.count(opt.value())) {
+        effect = static_cast<CallEffectKind>(op_call_effect[opt.value()]->value);
+      }
+    }
+
+    // Visit arguments first so any BufferLoad arguments are recorded as reads
+    // prior to the call's potential mutations.
+    Parent::VisitExpr_(op);
+
+    if (effect == CallEffectKind::kUpdateState) {
+      auto accesses = CallBufferAccessCollector::Collect(op, data_var_to_buffers_);
+      auto& current_block = out_->control_flow_.back();
+      for (const auto& access : accesses) {
+        if (access.may_read) {
+          current_block.touch_points.push_back(BufferTouch{
+              access.buffer, Bool(true), tirx::Call(access.buffer->dtype, builtin::undef(), {}),
+              {}, BufferTouch::AccessType::Read});
+        }
+        if (access.may_write) {
+          current_block.touch_points.push_back(BufferTouch{
+              access.buffer, Bool(true), tirx::Call(access.buffer->dtype, builtin::undef(), {}),
+              {}, BufferTouch::AccessType::OpaqueWrite});
+          block_has_opaque_write_ = true;
+        }
+      }
+    }
   }
 
   void VisitExpr_(const BufferLoadNode* op) override {
@@ -348,8 +620,10 @@ class ControlFlowGraphBuilder final : public IRVisitorWithAnalyzer {
   }
 
   void VisitStmt_(const BufferStoreNode* op) override {
+    block_has_opaque_write_ = false;
     Parent::VisitStmt_(op);
     VisitAccess(ffi::GetRef<BufferStore>(op), BufferTouch::AccessType::Write, op->value);
+    block_has_opaque_write_ = false;
     // Appending a control block ensures that all control blocks have
     // at most one statement that changes the buffer contents.
     auto prev_block = CurrentControlBlock();
@@ -633,6 +907,12 @@ class ControlFlowGraphBuilder final : public IRVisitorWithAnalyzer {
 
   // Track in order to know what statement initiated the buffer access
   Stmt current_stmt_;
+
+  // Map from Buffer::data (and handle aliases) to the Buffers backed by it
+  std::unordered_map<const VarNode*, std::vector<Buffer>> data_var_to_buffers_;
+
+  // Set when the current statement executed an opaque call that may write a buffer
+  bool block_has_opaque_write_{false};
 
   // Output data structure
   ControlFlowGraph* out_;
@@ -1162,6 +1442,10 @@ void BufferState::ApplyTouches(const ffi::Map<Buffer, ffi::Array<Var>>& axis_var
 
   for (auto& touch : touch_points) {
     if (touch.touch_type == BufferTouch::AccessType::Read) {
+      continue;
+    }
+    if (touch.touch_type == BufferTouch::AccessType::OpaqueWrite) {
+      keep_prior_known_at.Set(touch.buffer, Bool(false));
       continue;
     }
 
