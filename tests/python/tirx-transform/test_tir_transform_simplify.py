@@ -14,6 +14,8 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+import pytest
+
 import tvm
 import tvm.testing
 from tvm.script import ir as I
@@ -1975,6 +1977,76 @@ def test_nested_if_elimination():
             b[i0, j0] = T.if_then_else(i0 == 1 and 6 <= j0, 0, T.max(0, a[i0, j0]))
 
     after = _apply_simplify(before)
+    tvm.ir.assert_structural_equal(after, expected)
+
+
+@pytest.mark.parametrize(
+    "src_dtype,dst_dtype,lanes",
+    [
+        ("float16", "int16", 8),
+        ("float16", "float32", 4),
+        ("float32", "float16", 4),
+        ("int16", "int64", 2),
+    ],
+)
+@pytest.mark.parametrize("mode", ["prop_expr", "prop_cond"])
+def test_simplify_propagate_knowns_vectorized_cast(src_dtype, dst_dtype, lanes, mode):
+    """UnwrapVectorExpr must scalarize vectorized Cast nodes without lane mismatch."""
+    size = lanes * 8
+    dst_vec_dtype = f"{dst_dtype}x{lanes}"
+
+    @T.prim_func(private=True)
+    def before(
+        X: T.Buffer((size,), src_dtype),
+        O: T.Buffer((size,), dst_dtype),
+    ):
+        for j in range(8):
+            O[T.Ramp(j * lanes, 1, lanes)] = T.Cast(dst_vec_dtype, X[T.Ramp(j * lanes, 1, lanes)])
+
+    after = _apply_simplify(
+        before,
+        propagate_knowns_to_simplify_expressions=(mode == "prop_expr"),
+        propagate_knowns_to_prove_conditional=(mode == "prop_cond"),
+    )
+    tvm.tirx.analysis.verify_well_formed(after)
+
+
+def test_simplify_propagate_knowns_vectorized_cast_value():
+    """Scalarized vectorized Cast preserves value when propagating known expressions."""
+
+    @T.prim_func(private=True)
+    def before(O: T.Buffer((16,), "int32")):
+        for j in range(4):
+            O[T.Ramp(j * 4, 1, 4)] = T.Cast("int32x4", T.Broadcast(T.float32(3.0), 4))
+        O[0] = O[0] + 1
+
+    @T.prim_func(private=True)
+    def expected(O: T.Buffer((16,), "int32")):
+        for j in range(4):
+            O[T.Ramp(j * 4, 1, 4)] = T.Broadcast(3, 4)
+        O[0] = 4
+
+    after = _apply_simplify(before, propagate_knowns_to_simplify_expressions=True)
+    tvm.ir.assert_structural_equal(after, expected)
+
+
+def test_simplify_propagate_knowns_vectorized_cast_conditional():
+    """Scalarized vectorized Cast preserves value when proving conditionals."""
+
+    @T.prim_func(private=True)
+    def before(O: T.Buffer((16,), "int32")):
+        for j in range(4):
+            O[T.Ramp(j * 4, 1, 4)] = T.Cast("int32x4", T.Broadcast(T.float32(3.0), 4))
+        if O[0] == 3:
+            O[0] = 7
+
+    @T.prim_func(private=True)
+    def expected(O: T.Buffer((16,), "int32")):
+        for j in range(4):
+            O[T.Ramp(j * 4, 1, 4)] = T.Broadcast(3, 4)
+        O[0] = 7
+
+    after = _apply_simplify(before, propagate_knowns_to_prove_conditional=True)
     tvm.ir.assert_structural_equal(after, expected)
 
 
