@@ -189,6 +189,15 @@ class TransitiveComparisonAnalyzer::Impl {
 
     // The comparison operator.
     CompareResult result_{CompareResult::kInconsistent};
+
+    // If set, this comparison is one of the two bounds `min <= var`
+    // and `var < min + extent` added by binding `var` to a range whose
+    // extent is not known to be positive.  Holds the key of `var`.
+    //
+    // Both bounds only hold where `var` is defined.  Combining them
+    // through `var` gives `min < min + extent`, which is false for an
+    // empty range, e.g. after a zero-trip loop.
+    std::optional<Key> range_bound_of_{std::nullopt};
   };
 
   /*! \brief Generate a Comparison representing the given expression */
@@ -468,7 +477,9 @@ TransitiveComparisonAnalyzer::Impl::Comparison::WithLHS(Key new_lhs) const {
   if (new_lhs == lhs_) {
     return *this;
   } else if (new_lhs == rhs_) {
-    return Comparison(rhs_, lhs_, -offset_, Reverse(result_));
+    Comparison reversed(rhs_, lhs_, -offset_, Reverse(result_));
+    reversed.range_bound_of_ = range_bound_of_;
+    return reversed;
   } else {
     return std::nullopt;
   }
@@ -581,8 +592,25 @@ void TransitiveComparisonAnalyzer::Impl::Bind(const tirx::Var& var, const Range&
   if (is_const_int(range->extent, 1)) {
     AddKnown(var == range->min, &knowns_);
   } else {
+    size_t first_new = knowns_.size();
     AddKnown(var >= range->min, &knowns_);
     AddKnown(var < range->min + range->extent, &knowns_);
+
+    // A range whose extent may be zero or negative (e.g. a loop with a
+    // symbolic trip count) does not imply `min < min + extent`.  Mark
+    // the two bounds so that `DFSFromLHS` does not chain them through
+    // `var`, matching the `extent <= 0 || ...` encoding used by the Z3
+    // prover for the same binding.
+    const auto* extent_imm = range->extent.as<IntImmNode>();
+    if (!extent_imm || extent_imm->value <= 0) {
+      if (auto var_key = ExprToPreviousKey(var)) {
+        for (size_t i = first_new; i < knowns_.size(); i++) {
+          if (knowns_[i].lhs_ == var_key.value() || knowns_[i].rhs_ == var_key.value()) {
+            knowns_[i].range_bound_of_ = var_key;
+          }
+        }
+      }
+    }
   }
 }
 
@@ -692,10 +720,19 @@ TransitiveComparisonAnalyzer::Impl::DFSFromLHS(Key lhs_key, Key rhs_key) const {
   auto declare_known = [&](Comparison cmp) {
     std::vector<Comparison>& knowns = compared_to_lhs[cmp.rhs_];
 
+    // A tagged comparison may not be combined with every other
+    // comparison (see `range_bound_of_`), so it only stands in for a
+    // comparison with the same tag, or for an untagged one being
+    // replaced by an untagged one.
+    auto can_stand_in_for = [](const Comparison& stronger, const Comparison& weaker) {
+      return !stronger.range_bound_of_.has_value() ||
+             stronger.range_bound_of_ == weaker.range_bound_of_;
+    };
+
     // The comparison adds no new information, no modification
     // required.
     for (auto& prev_known : knowns) {
-      if (prev_known.Implies(cmp)) {
+      if (can_stand_in_for(prev_known, cmp) && prev_known.Implies(cmp)) {
         return;
       }
     }
@@ -709,7 +746,7 @@ TransitiveComparisonAnalyzer::Impl::DFSFromLHS(Key lhs_key, Key rhs_key) const {
     // This comparison is a stronger version of a previous constraint.
     // Therefore, replace the old version entirely.
     for (auto& prev_known : knowns) {
-      if (cmp.Implies(prev_known)) {
+      if (can_stand_in_for(cmp, prev_known) && cmp.Implies(prev_known)) {
         prev_known = cmp;
         return;
       }
@@ -754,6 +791,14 @@ TransitiveComparisonAnalyzer::Impl::DFSFromLHS(Key lhs_key, Key rhs_key) const {
       }
 
       for (const auto& prev : prev_knowns_using_middle) {
+        // `min <= var` and `var < min + extent` from the same range
+        // binding cannot be combined through `var`: together they
+        // claim the range is non-empty, which may not hold outside the
+        // scope of `var`.
+        if (prev.range_bound_of_ == middle_key && cmp.range_bound_of_ == middle_key) {
+          continue;
+        }
+
         CompareResult new_result = CompareResult::kUnknown;
         int64_t new_offset = prev.offset_ + cmp.offset_;
 
@@ -778,6 +823,11 @@ TransitiveComparisonAnalyzer::Impl::DFSFromLHS(Key lhs_key, Key rhs_key) const {
 
         if (new_result != CompareResult::kUnknown) {
           Comparison new_known(lhs_key, right_key, new_offset, new_result);
+          // Keep the tag only while its variable is the new RHS, where
+          // the next step may use it as the middle.
+          if (cmp.range_bound_of_ == right_key) {
+            new_known.range_bound_of_ = cmp.range_bound_of_;
+          }
           new_knowns_using_lhs.push_back(new_known);
         }
       }
