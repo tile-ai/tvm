@@ -728,6 +728,49 @@ def test_remove_transitively_provable_condition():
         tvm.ir.assert_structural_equal(after, expected_func)
 
 
+def test_transitive_condition_after_possibly_empty_loop():
+    """Loop bounds must not prove the loop ran after the loop ends
+
+    Binding `k` to `[0, n)` gives `0 <= k` and `k < n`.  Chaining the
+    two through `k` gives `0 < n`, which only holds inside the loop.
+    After a zero-trip loop, `n > 0` is false.
+    """
+
+    @T.prim_func(private=True)
+    def before(A: T.Buffer(2, "bool"), n: T.int32):
+        for k in range(n):
+            A[0] = 0 < n
+        A[1] = 0 < n
+
+    @T.prim_func(private=True)
+    def expected(A: T.Buffer(2, "bool"), n: T.int32):
+        for k in range(n):
+            A[0] = True
+        A[1] = 0 < n
+
+    after = _apply_simplify(before, transitively_prove_inequalities=True)
+    tvm.ir.assert_structural_equal(after, expected)
+
+
+def test_transitive_bounds_of_constant_loop():
+    """Loop bounds can still be chained when the extent is a positive constant"""
+
+    @T.prim_func(private=True)
+    def before(A: T.Buffer(16, "bool"), n: T.int32):
+        for k in range(16):
+            if n <= k:
+                A[k] = n < 16
+
+    @T.prim_func(private=True)
+    def expected(A: T.Buffer(16, "bool"), n: T.int32):
+        for k in range(16):
+            if n <= k:
+                A[k] = True
+
+    after = _apply_simplify(before, transitively_prove_inequalities=True)
+    tvm.ir.assert_structural_equal(after, expected)
+
+
 def test_suppress_transitively_provable_condition():
     @T.prim_func(private=True)
     def before(A: T.Buffer(1, "bool"), i: T.int32, j: T.int32, k: T.int32):
